@@ -19,7 +19,8 @@ pub struct NetworkConnection {
 }
 
 pub struct ProcessCollector {
-    system: System,
+    /// `None` when sysinfo cannot snapshot processes. Scan continues with an empty list.
+    system: Option<System>,
 }
 
 /// Exact match of a process basename. `cursor-agent-st` does not match `cursor`.
@@ -46,23 +47,46 @@ fn strip_exe_suffix(name: &str) -> &str {
 }
 
 impl ProcessCollector {
+    /// Snapshot running processes for agent matching.
+    ///
+    /// If sysinfo cannot take a snapshot, logs a warning and treats the process
+    /// list as empty so `balerx scan` still emits config and secret findings.
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            system: System::new_all(),
+        match System::new_all() {
+            Ok(system) => Self {
+                system: Some(system),
+            },
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "process snapshot unavailable; treating agent processes as not running"
+                );
+                Self { system: None }
+            }
         }
     }
 
+    #[cfg(test)]
+    fn empty() -> Self {
+        Self { system: None }
+    }
+
     pub fn refresh(&mut self) {
-        self.system.refresh_all();
+        if let Some(system) = self.system.as_mut() {
+            system.refresh_all();
+        }
     }
 
     pub fn find_agent_processes(&mut self, agent_names: &[String]) -> Vec<ProcessSnapshot> {
         self.refresh();
+        let Some(system) = self.system.as_ref() else {
+            return Vec::new();
+        };
 
         let mut matches = Vec::new();
 
-        for (pid, process) in self.system.processes() {
+        for (pid, process) in system.processes() {
             let process_name = process.name().to_string_lossy();
 
             for agent_name in agent_names {
@@ -194,7 +218,7 @@ impl Default for ProcessCollector {
 
 #[cfg(test)]
 mod tests {
-    use super::process_name_matches;
+    use super::{process_name_matches, ProcessCollector};
 
     #[test]
     fn process_match_is_the_basename_only() {
@@ -206,5 +230,12 @@ mod tests {
         ));
         assert!(!process_name_matches("cursor-agent-st", "cursor"));
         assert!(!process_name_matches("cursor-helper", "cursor"));
+    }
+
+    #[test]
+    fn unavailable_process_snapshot_returns_no_agent_processes() {
+        let mut collector = ProcessCollector::empty();
+        let names = ["cursor".to_string(), "claude".to_string()];
+        assert!(collector.find_agent_processes(&names).is_empty());
     }
 }

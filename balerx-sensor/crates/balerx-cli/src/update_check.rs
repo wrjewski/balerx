@@ -84,7 +84,7 @@ balerx {version}
 This command does not download or replace the binary.
 Install a published release from https://github.com/wrjewski/balerx :
   {command}
-Pin a release with BALERX_VERSION, for example BALERX_VERSION=0.1.8.
+Pin a release with BALERX_VERSION, for example BALERX_VERSION=0.2.0.
 SHA256SUMS is checked always. If cosign is on PATH, the script also verifies the keyless Sigstore bundle.",
         version = env!("CARGO_PKG_VERSION"),
         command = install_command(windows),

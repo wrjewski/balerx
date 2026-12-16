@@ -41,6 +41,7 @@ pub struct GuardStatus {
     pub claude_project: bool,
     pub cursor_user: bool,
     pub claude_settings: PathBuf,
+    pub claude_project_settings: Option<PathBuf>,
     pub cursor_hooks: PathBuf,
 }
 
@@ -107,17 +108,22 @@ impl HookInstaller {
 
     #[must_use]
     pub fn status(&self) -> GuardStatus {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        self.status_from(&cwd)
+    }
+
+    #[must_use]
+    pub fn status_from(&self, cwd: &Path) -> GuardStatus {
         let claude_settings = self.home.join(".claude").join("settings.json");
         let cursor_hooks = self.home.join(".cursor").join("hooks.json");
-        let project = std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join(".claude")
-            .join("settings.json");
+        let (claude_project, claude_project_settings) =
+            claude_project_status(cwd, &claude_settings);
         GuardStatus {
             claude_user: file_contains_balerx_hook(&claude_settings),
-            claude_project: file_contains_balerx_hook(&project),
+            claude_project,
             cursor_user: file_contains_balerx_hook(&cursor_hooks),
             claude_settings,
+            claude_project_settings,
             cursor_hooks,
         }
     }
@@ -335,12 +341,29 @@ fn is_balerx_binary_token(token: &str) -> bool {
 }
 
 /// True when `text` is a Balerx hook command or contains one inside quotes.
-/// Settings files store the command in a JSON string.
+/// Settings files store the command in a JSON string, including PowerShell
+/// `& "path"` forms whose quotes are escaped in the file.
 #[must_use]
 pub fn text_contains_balerx_hook(text: &str) -> bool {
     if is_balerx_hook_command(text) {
         return true;
     }
+    if let Ok(value) = serde_json::from_str::<Value>(text) {
+        return json_contains_balerx_hook(&value);
+    }
+    quoted_text_contains_balerx_hook(text)
+}
+
+fn json_contains_balerx_hook(value: &Value) -> bool {
+    match value {
+        Value::String(s) => is_balerx_hook_command(s),
+        Value::Array(items) => items.iter().any(json_contains_balerx_hook),
+        Value::Object(map) => map.values().any(json_contains_balerx_hook),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+fn quoted_text_contains_balerx_hook(text: &str) -> bool {
     let mut current = String::new();
     let mut quote = None;
     for ch in text.chars() {
@@ -642,8 +665,22 @@ fn write_json(path: &Path, value: &Value) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let text = serde_json::to_string_pretty(value)?;
+    let mut text = serde_json::to_string_pretty(value)?;
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
     fs::write(path, text).with_context(|| format!("Failed to write {}", path.display()))
+}
+
+/// Project hooks are a separate `.claude/settings.json` under the working
+/// directory. When that path is the user file (cwd is HOME), it is not a
+/// project hook.
+fn claude_project_status(cwd: &Path, user_settings: &Path) -> (bool, Option<PathBuf>) {
+    let project = cwd.join(".claude").join("settings.json");
+    if path_identity(&project) == path_identity(user_settings) {
+        return (false, None);
+    }
+    (file_contains_balerx_hook(&project), Some(project))
 }
 
 /// User settings, plus a project settings file when that file already exists.
@@ -1222,6 +1259,76 @@ mod tests {
         assert_eq!(again.len(), 2);
         assert_one_hook_each(&user_settings);
         assert_one_hook_each(&project_settings);
+        let _ = fs::remove_dir_all(home);
+        let _ = fs::remove_dir_all(project);
+    }
+
+    #[test]
+    fn json_settings_with_powershell_hook_command_are_detected() {
+        let command = format_hook_command(r"C:\Users\bob\balerx.exe", "pre_tool_use", true);
+        let text = serde_json::to_string_pretty(&serde_json::json!({
+            "theme": "dark",
+            "hooks": {
+                "PreToolUse": [{
+                    "matcher": "*",
+                    "hooks": [{ "type": "command", "command": command }]
+                }]
+            }
+        }))
+        .expect("json");
+        assert!(
+            text_contains_balerx_hook(&text),
+            "status should see a PowerShell-quoted hook in JSON, got {text}"
+        );
+    }
+
+    #[test]
+    fn install_twice_keeps_unrelated_key_order() {
+        let home = temp_home("key-order");
+        let settings = home.join(".claude").join("settings.json");
+        fs::create_dir_all(settings.parent().expect("parent")).expect("dir");
+        fs::write(&settings, "{\"theme\":\"dark\",\"model\":\"opus\"}\n").expect("seed");
+        merge_claude_file(&settings).expect("first");
+        merge_claude_file(&settings).expect("second");
+        let text = fs::read_to_string(&settings).expect("read");
+        let theme = text.find("\"theme\"").expect("theme");
+        let model = text.find("\"model\"").expect("model");
+        assert!(
+            theme < model,
+            "unrelated keys should keep file order, got {text}"
+        );
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn status_from_home_does_not_treat_user_file_as_project() {
+        let home = temp_home("status-home");
+        let settings = home.join(".claude").join("settings.json");
+        merge_claude_file(&settings).expect("install");
+        let installer = HookInstaller::with_home(&home);
+        let status = installer.status_from(&home);
+        assert!(status.claude_user);
+        assert!(!status.claude_project);
+        assert!(status.claude_project_settings.is_none());
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn status_from_project_labels_a_separate_settings_file() {
+        let home = temp_home("status-user");
+        let project = temp_home("status-project");
+        let user_settings = home.join(".claude").join("settings.json");
+        let project_settings = project.join(".claude").join("settings.json");
+        merge_claude_file(&user_settings).expect("user");
+        merge_claude_file(&project_settings).expect("project");
+        let installer = HookInstaller::with_home(&home);
+        let status = installer.status_from(&project);
+        assert!(status.claude_user);
+        assert!(status.claude_project);
+        assert_eq!(
+            status.claude_project_settings.as_deref(),
+            Some(project_settings.as_path())
+        );
         let _ = fs::remove_dir_all(home);
         let _ = fs::remove_dir_all(project);
     }

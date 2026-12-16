@@ -72,7 +72,7 @@ fn hook_gap_reports_name_the_install_command_in_every_format() {
         .as_array()
         .expect("findings")
         .iter()
-        .filter(|finding| finding["rule_id"] == "HookGapNoGuard")
+        .filter(|finding| finding["rule_id"] == "HOOK-GAP-001")
         .map(|finding| finding["suggested_fix"].as_str().unwrap_or(""))
         .collect();
     assert!(fixes.contains(
@@ -133,9 +133,10 @@ fn unknown_agent_lists_the_documented_values() {
             .output()
             .expect("run");
         let err = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            !output.status.success(),
-            "{} should fail: {err}",
+        assert_eq!(
+            output.status.code(),
+            Some(64),
+            "{} should be a usage error, not a finding: {err}",
             args.join(" ")
         );
         assert!(

@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod canary;
+pub mod command_analyze;
 pub mod config;
 pub mod discovery;
 pub mod finding;
@@ -67,6 +68,7 @@ mod tests {
         assert_eq!(result.schema_version, "1.0.0");
         assert_eq!(result.summary.agents_found, 0);
         assert_eq!(result.summary.findings_count, 0);
+        assert_eq!(result.summary.skipped, 0);
         assert_eq!(result.summary.risk_score, 0);
     }
 }

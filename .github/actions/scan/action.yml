@@ -2,7 +2,7 @@ name: Balerx Gate scan
 description: Download a prebuilt balerx release, scan the workspace, and upload SARIF.
 inputs:
   version:
-    description: Release version without a leading v, for example 0.1.8. Empty uses the latest release.
+    description: Release version without a leading v, for example 0.2.0. Empty uses the latest release.
     required: false
     default: ''
   path:
@@ -107,7 +107,7 @@ runs:
           *) echo "unsupported fail-on: $FAIL_ON" >&2; exit 2 ;;
         esac
         set +e
-        balerx scan "$SCAN_PATH" --format sarif --fail-on "$FAIL_ON" --no-color > "$SARIF_FILE"
+        balerx scan "$SCAN_PATH" --quiet --format sarif --fail-on "$FAIL_ON" --no-color > "$SARIF_FILE"
         code=$?
         set -e
         echo "exit_code=${code}" >> "$GITHUB_OUTPUT"

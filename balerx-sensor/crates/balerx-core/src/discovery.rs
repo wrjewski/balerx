@@ -1,8 +1,31 @@
 use crate::agent::{Agent, AgentDefinition, AgentStatus, Platform};
 use crate::config::{self, McpConfig};
 use crate::secret::SecretDetector;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use tracing::{debug, info};
+
+/// Stable identity for one config file across relative, absolute, and symlink aliases.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ConfigFileKey(ConfigFileKeyKind);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ConfigFileKeyKind {
+    #[cfg(unix)]
+    Unix {
+        dev: u64,
+        ino: u64,
+    },
+    Path(String),
+}
+
+/// Identity used to scan each file once when discovery and a walk name the same file.
+#[must_use]
+pub fn config_file_key(path: &Path) -> ConfigFileKey {
+    if let Some(key) = os_file_key(path) {
+        return key;
+    }
+    ConfigFileKey(ConfigFileKeyKind::Path(path_key(path)))
+}
 
 pub struct AgentDiscovery {
     definitions: Vec<AgentDefinition>,
@@ -19,7 +42,7 @@ impl AgentDiscovery {
     }
 
     pub fn discover_all(&self) -> Vec<Agent> {
-        let discovered = self.discover();
+        let discovered = self.discover_in(None);
         info!("Discovered {} agents", discovered.len());
         discovered
     }
@@ -27,14 +50,16 @@ impl AgentDiscovery {
     /// Same result as [`discover_all`], without the info log.
     #[must_use]
     pub fn discover_quiet(&self) -> Vec<Agent> {
-        self.discover()
+        self.discover_in(None)
     }
 
-    fn discover(&self) -> Vec<Agent> {
+    /// Discover agents, resolving project-relative config names against `project`.
+    #[must_use]
+    pub fn discover_in(&self, project: Option<&Path>) -> Vec<Agent> {
         let mut discovered = Vec::new();
 
         for def in &self.definitions {
-            if let Some(agent) = self.discover_agent(def) {
+            if let Some(agent) = self.discover_agent(def, project) {
                 discovered.push(agent);
             }
         }
@@ -42,7 +67,7 @@ impl AgentDiscovery {
         discovered
     }
 
-    fn discover_agent(&self, def: &AgentDefinition) -> Option<Agent> {
+    fn discover_agent(&self, def: &AgentDefinition, project: Option<&Path>) -> Option<Agent> {
         let mut config_paths = Vec::new();
         let mut found_any = false;
 
@@ -51,7 +76,7 @@ impl AgentDiscovery {
                 continue;
             }
 
-            for expanded in def.expand_config_paths(&config.path) {
+            for expanded in def.expand_config_paths_in(&config.path, project) {
                 if expanded.is_file() {
                     debug!("Found config for {}: {:?}", def.name, expanded);
                     remember_config(&mut config_paths, expanded);
@@ -148,11 +173,77 @@ impl AgentDiscovery {
 }
 
 fn remember_config(paths: &mut Vec<PathBuf>, expanded: PathBuf) {
-    let canonical = expanded.canonicalize().unwrap_or(expanded);
-    if paths.iter().any(|existing| existing == &canonical) {
+    let key = config_file_key(&expanded);
+    if paths
+        .iter()
+        .any(|existing| config_file_key(existing) == key)
+    {
         return;
     }
-    paths.push(canonical);
+    paths.push(expanded.canonicalize().unwrap_or(expanded));
+}
+
+fn os_file_key(path: &Path) -> Option<ConfigFileKey> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(path).ok()?;
+        unix_file_key(meta.dev(), meta.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Unix identity is device+inode. A zero inode is not unique (some remote
+/// filesystems report 0 for every file), so those paths fall back to `path_key`.
+#[cfg(unix)]
+fn unix_file_key(dev: u64, ino: u64) -> Option<ConfigFileKey> {
+    if ino == 0 {
+        None
+    } else {
+        Some(ConfigFileKey(ConfigFileKeyKind::Unix { dev, ino }))
+    }
+}
+
+fn path_key(path: &Path) -> String {
+    let resolved = path
+        .canonicalize()
+        .unwrap_or_else(|_| lexical_absolute(path));
+    let mut text = resolved.to_string_lossy().replace('\\', "/");
+    if let Some(stripped) = text.strip_prefix("//?/") {
+        text = stripped.to_string();
+    }
+    #[cfg(windows)]
+    {
+        text.make_ascii_lowercase();
+    }
+    text
+}
+
+fn lexical_absolute(path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+    };
+    let mut out = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let _ = out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        joined
+    } else {
+        out
+    }
 }
 
 impl Default for AgentDiscovery {
@@ -195,7 +286,9 @@ impl ConfigScanner {
         result.mcp_config = inspected.mcp;
         let location = path.to_string_lossy();
         if let Ok(json) = serde_json::from_str::<serde_json::Value>(content) {
-            result.secrets_found = self.secret_detector.scan_json(&json, &location);
+            result.secrets_found =
+                self.secret_detector
+                    .scan_json_with_source(&json, "", Some(content));
         } else {
             result.secrets_found = self.secret_detector.scan_text(content, &location);
         }
@@ -221,19 +314,133 @@ pub struct ScanConfigResult {
 
 #[cfg(test)]
 mod tests {
-    use super::remember_config;
+    use super::{config_file_key, path_key, remember_config};
     use std::fs;
+    use std::path::Path;
+    use std::path::PathBuf;
+
+    fn unique_root(label: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "balerx-dedupe-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).expect("dir");
+        root
+    }
 
     #[test]
     fn the_same_config_file_is_recorded_once() {
-        let root = std::env::temp_dir().join(format!("balerx-dedupe-{}", std::process::id()));
-        fs::create_dir_all(&root).expect("dir");
+        let root = unique_root("dot");
         let file = root.join("mcp.json");
         fs::write(&file, "{}").expect("file");
+        let dotted = PathBuf::from(format!("{}/./mcp.json", root.display()));
+        assert_ne!(file.as_os_str(), dotted.as_os_str());
+        assert_eq!(config_file_key(&file), config_file_key(&dotted));
         let mut paths = Vec::new();
         remember_config(&mut paths, file.clone());
-        remember_config(&mut paths, root.join(".").join("mcp.json"));
+        remember_config(&mut paths, dotted);
         assert_eq!(paths.len(), 1);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn distinct_files_keep_distinct_identities() {
+        let root = unique_root("two");
+        let first = root.join("a.json");
+        let second = root.join("b.json");
+        fs::write(&first, "{}").expect("first");
+        fs::write(&second, "{}").expect("second");
+        assert_ne!(config_file_key(&first), config_file_key(&second));
+        let mut paths = Vec::new();
+        remember_config(&mut paths, first);
+        remember_config(&mut paths, second);
+        assert_eq!(paths.len(), 2);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn path_key_collapses_dot_segments_when_canonicalize_cannot() {
+        let missing = Path::new("/balerx-missing-config-root/./mcp.json");
+        let clean = Path::new("/balerx-missing-config-root/mcp.json");
+        assert_eq!(path_key(missing), path_key(clean));
+        assert_ne!(
+            path_key(Path::new("/balerx-missing-config-root/a.json")),
+            path_key(Path::new("/balerx-missing-config-root/b.json"))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn path_key_matches_verbatim_and_dotted_windows_aliases() {
+        assert_eq!(
+            path_key(Path::new(r"\\?\C:\Work\.mcp.json")),
+            path_key(Path::new(r"c:\work\.mcp.json"))
+        );
+        assert_eq!(
+            path_key(Path::new(r"C:\Work\.\.mcp.json")),
+            path_key(Path::new(r"C:\Work\.mcp.json"))
+        );
+        assert_ne!(
+            path_key(Path::new(r"C:\Work\a.json")),
+            path_key(Path::new(r"C:\Work\b.json"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zero_inode_is_not_a_shared_identity() {
+        use super::unix_file_key;
+        assert!(unix_file_key(0, 0).is_none());
+        assert!(unix_file_key(8, 0).is_none());
+        let first = unix_file_key(8, 1).expect("first");
+        let second = unix_file_key(8, 2).expect("second");
+        assert_ne!(first, second);
+        assert_eq!(first, unix_file_key(8, 1).expect("again"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_and_unreadable_aliases_share_one_identity() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let root = unique_root("alias");
+        let file = root.join("mcp.json");
+        fs::write(&file, "{}").expect("file");
+        let link = root.join("linked.json");
+        symlink(&file, &link).expect("symlink");
+        let mut perms = fs::metadata(&file).expect("metadata").permissions();
+        perms.set_mode(0o000);
+        fs::set_permissions(&file, perms).expect("chmod");
+        assert_eq!(config_file_key(&file), config_file_key(&link));
+        assert_eq!(
+            config_file_key(&file),
+            config_file_key(&root.join(".").join("mcp.json"))
+        );
+        let mut paths = Vec::new();
+        remember_config(&mut paths, file);
+        remember_config(&mut paths, link);
+        assert_eq!(paths.len(), 1);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn scan_config_returns_err_for_a_directory_and_a_missing_file() {
+        let scanner = super::ConfigScanner::new().expect("scanner");
+        let root = std::env::temp_dir().join(format!(
+            "balerx-unreadable-io-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).expect("dir");
+        let missing = root.join("missing.json");
+        assert!(scanner.scan_config(&root).is_err());
+        assert!(scanner.scan_config(&missing).is_err());
         fs::remove_dir_all(&root).ok();
     }
 }

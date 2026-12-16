@@ -73,6 +73,80 @@ fn installed_hook_exits_0_even_with_strict() {
 }
 
 #[test]
+fn status_from_home_does_not_label_user_hooks_as_project() {
+    let home = temp_dir("scope-home");
+    fs::create_dir_all(home.join(".claude")).expect("claude");
+    let binary = env!("CARGO_BIN_EXE_balerx");
+    let payload = serde_json::json!({
+        "hooks": {
+            "PreToolUse": [{
+                "matcher": "*",
+                "hooks": [{
+                    "type": "command",
+                    "command": format!("{binary} hook --event-type pre_tool_use")
+                }]
+            }]
+        }
+    });
+    fs::write(
+        home.join(".claude").join("settings.json"),
+        payload.to_string(),
+    )
+    .expect("settings");
+    let output = status(&home, &home, &[]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "status failed: {stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.contains("Claude Code user hooks: installed"));
+    assert!(stdout
+        .contains("Claude Code project hooks: not installed (working directory is the user home)"));
+    assert!(!stdout.contains("Claude Code project hooks: installed"));
+}
+
+#[test]
+fn status_from_a_project_folder_shows_the_project_path() {
+    let home = temp_dir("scope-user");
+    let work = temp_dir("scope-project");
+    fs::create_dir_all(work.join(".claude")).expect("project claude");
+    let binary = env!("CARGO_BIN_EXE_balerx");
+    let payload = serde_json::json!({
+        "hooks": {
+            "PreToolUse": [{
+                "matcher": "*",
+                "hooks": [{
+                    "type": "command",
+                    "command": format!("{binary} hook --event-type pre_tool_use")
+                }]
+            }]
+        }
+    });
+    fs::write(
+        work.join(".claude").join("settings.json"),
+        payload.to_string(),
+    )
+    .expect("settings");
+    let output = status(&home, &work, &[]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "status failed: {stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.contains("Claude Code user hooks: not installed"));
+    assert!(stdout.contains("Claude Code project hooks: installed"));
+    assert!(stdout.contains(
+        &work
+            .join(".claude")
+            .join("settings.json")
+            .display()
+            .to_string()
+    ));
+}
+
+#[test]
 fn missing_hook_binary_exits_nonzero() {
     let home = temp_dir("missing-bin-home");
     let work = temp_dir("missing-bin-work");

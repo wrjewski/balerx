@@ -1,6 +1,6 @@
 use fancy_regex::Regex;
-use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
+use std::sync::LazyLock;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SecretPattern {
@@ -25,7 +25,7 @@ pub struct SecretMatch {
     pub line: Option<u32>,
 }
 
-static SECRET_PATTERNS: Lazy<Vec<SecretPattern>> = Lazy::new(|| {
+static SECRET_PATTERNS: LazyLock<Vec<SecretPattern>> = LazyLock::new(|| {
     vec![
         SecretPattern {
             name: "AWS Access Key".to_string(),
@@ -35,8 +35,50 @@ static SECRET_PATTERNS: Lazy<Vec<SecretPattern>> = Lazy::new(|| {
         },
         SecretPattern {
             name: "AWS Secret Key".to_string(),
-            pattern: r#"(?i)aws(.{0,20})?['"][0-9a-zA-Z/+]{40}['"]"#.to_string(),
+            pattern: r#"(?i)aws[_-]?secret[_-]?access[_-]?key['"\s]*[:=]['"\s]*[A-Za-z0-9/+=]{40}"#
+                .to_string(),
             severity: SecretSeverity::Critical,
+        },
+        SecretPattern {
+            name: "Google API Key".to_string(),
+            pattern: r"AIza[0-9A-Za-z\-_]{35}".to_string(),
+            severity: SecretSeverity::High,
+        },
+        SecretPattern {
+            name: "JSON Web Token".to_string(),
+            pattern: r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+".to_string(),
+            severity: SecretSeverity::High,
+        },
+        SecretPattern {
+            name: "npm Access Token".to_string(),
+            pattern: r"npm_[A-Za-z0-9]{36}".to_string(),
+            severity: SecretSeverity::High,
+        },
+        SecretPattern {
+            name: "Hugging Face Token".to_string(),
+            pattern: r"hf_[A-Za-z0-9]{32,}".to_string(),
+            severity: SecretSeverity::High,
+        },
+        SecretPattern {
+            name: "PEM Private Key".to_string(),
+            pattern: r"-----BEGIN [A-Z ]*PRIVATE KEY-----".to_string(),
+            severity: SecretSeverity::Critical,
+        },
+        SecretPattern {
+            name: "Hex Token".to_string(),
+            pattern: r"(?i)(?:api[_-]?key|token|secret)\s*[=:]\s*[0-9a-f]{32}\b".to_string(),
+            severity: SecretSeverity::Medium,
+        },
+        SecretPattern {
+            name: "GitHub Classic PAT".to_string(),
+            pattern: r"(?i)(?:github|gh_token|ghp|pat)\w*\s*[=:]\s*[0-9a-f]{40}\b".to_string(),
+            severity: SecretSeverity::High,
+        },
+        SecretPattern {
+            name: "Authorization Bearer".to_string(),
+            pattern: r"(?i)(?:authorization\s*[=:]\s*)?bearer\s+[A-Za-z0-9._\-+/=]{16,}"
+                .to_string(),
+            severity: SecretSeverity::High,
         },
         SecretPattern {
             name: "GitHub Token".to_string(),
@@ -121,10 +163,10 @@ impl SecretDetector {
 
         for (name, regex, severity) in &self.patterns {
             if let Ok(Some(mat)) = regex.find(text) {
-                if is_generic(name)
-                    && specific_spans
-                        .iter()
-                        .any(|(start, end)| mat.start() < *end && mat.end() > *start)
+                if specific_spans
+                    .iter()
+                    .any(|(start, end)| mat.start() < *end && mat.end() > *start)
+                    && (is_generic(name) || name == "Authorization Bearer" || name == "Hex Token")
                 {
                     continue;
                 }
@@ -132,6 +174,9 @@ impl SecretDetector {
                     specific_spans.push((mat.start(), mat.end()));
                 }
                 let matched_text = mat.as_str();
+                if is_documentation_example(matched_text) {
+                    continue;
+                }
                 let redacted = redact_secret(matched_text);
                 let line = u32::try_from(
                     text[..mat.start()]
@@ -157,6 +202,17 @@ impl SecretDetector {
 
     #[must_use]
     pub fn scan_json(&self, json: &serde_json::Value, location: &str) -> Vec<SecretMatch> {
+        self.scan_json_with_source(json, location, None)
+    }
+
+    /// Same as [`Self::scan_json`], using `source` to set the original file line of each JSON key.
+    #[must_use]
+    pub fn scan_json_with_source(
+        &self,
+        json: &serde_json::Value,
+        location: &str,
+        source: Option<&str>,
+    ) -> Vec<SecretMatch> {
         let mut matches = Vec::new();
 
         match json {
@@ -165,18 +221,26 @@ impl SecretDetector {
             }
             serde_json::Value::Object(map) => {
                 for (key, value) in map {
-                    let nested_location = format!("{location}.{key}");
+                    let nested_location = json_child_path(location, key);
                     if let serde_json::Value::String(text) = value {
-                        matches.extend(self.scan_text(&format!("{key}={text}"), &nested_location));
+                        let mut found = self.scan_text(&format!("{key}={text}"), &nested_location);
+                        if let Some(source) = source {
+                            if let Some(line) = line_of_json_key(source, key) {
+                                for item in &mut found {
+                                    item.line = Some(line);
+                                }
+                            }
+                        }
+                        matches.extend(found);
                     } else {
-                        matches.extend(self.scan_json(value, &nested_location));
+                        matches.extend(self.scan_json_with_source(value, &nested_location, source));
                     }
                 }
             }
             serde_json::Value::Array(arr) => {
                 for (idx, value) in arr.iter().enumerate() {
                     let nested_location = format!("{location}[{idx}]");
-                    matches.extend(self.scan_json(value, &nested_location));
+                    matches.extend(self.scan_json_with_source(value, &nested_location, source));
                 }
             }
             _ => {}
@@ -192,8 +256,42 @@ impl Default for SecretDetector {
     }
 }
 
+fn json_child_path(parent: &str, key: &str) -> String {
+    if parent.is_empty() {
+        key.to_string()
+    } else {
+        format!("{parent}.{key}")
+    }
+}
+
+fn line_of_json_key(source: &str, key: &str) -> Option<u32> {
+    let quoted = serde_json::to_string(key).ok()?;
+    let mut offset = 0;
+    while offset < source.len() {
+        let rest = source.get(offset..)?;
+        let rel = rest.find(&quoted)?;
+        let idx = offset + rel;
+        let after = source.get(idx + quoted.len()..)?;
+        if after.trim_start().starts_with(':') {
+            return u32::try_from(source[..idx].bytes().filter(|byte| *byte == b'\n').count() + 1)
+                .ok();
+        }
+        offset = idx + quoted.len();
+        if offset <= idx {
+            return None;
+        }
+    }
+    None
+}
+
 fn is_generic(name: &str) -> bool {
     name.starts_with("Generic ")
+}
+
+fn is_documentation_example(value: &str) -> bool {
+    let access = ["AKIA", "IOSFODNN7", "EXAMPLE"].concat();
+    let secret = ["wJalrXUtnFEMI", "/K7MDENG/", "bPxRfiCY", "EXAMPLEKEY"].concat();
+    value.contains(&access) || value.contains(&secret)
 }
 
 fn redact_secret(value: &str) -> String {
@@ -213,7 +311,7 @@ mod tests {
     #[test]
     fn test_aws_key_detection() {
         let detector = SecretDetector::new().unwrap();
-        let key = crate::canary::synthetic_aws_example_access_key();
+        let key = crate::canary::synthetic_aws_canary_access_key();
         let text = format!("AWS_ACCESS_KEY_ID={key}");
         let matches = detector.scan_text(&text, "test");
         assert!(!matches.is_empty());
@@ -222,10 +320,44 @@ mod tests {
 
     #[test]
     fn test_redaction() {
-        let secret = crate::canary::synthetic_aws_example_access_key();
+        let secret = crate::canary::synthetic_aws_canary_access_key();
         let redacted = redact_secret(&secret);
         assert!(redacted.starts_with("AKIA"));
         assert!(redacted.contains("REDACTED"));
         assert!(!redacted.contains(&secret[4..]));
+    }
+
+    fn github_token(fill: char) -> String {
+        format!("ghp_{}", fill.to_string().repeat(36))
+    }
+
+    #[test]
+    fn two_github_tokens_in_one_json_object_keep_key_paths_and_source_lines() {
+        let token_a = github_token('A');
+        let token_b = github_token('B');
+        let source = format!(
+            "{{\n  \"env\": {{\n    \"TOKEN_A\": \"{token_a}\",\n    \"TOKEN_B\": \"{token_b}\"\n  }}\n}}\n"
+        );
+        let json: serde_json::Value = serde_json::from_str(&source).expect("json");
+        let detector = SecretDetector::new().unwrap();
+        let matches = detector.scan_json_with_source(&json, ".mcp.json", Some(&source));
+        let github: Vec<_> = matches
+            .iter()
+            .filter(|item| item.pattern_name == "GitHub Token")
+            .collect();
+        assert_eq!(github.len(), 2, "{matches:?}");
+        let loc_a = github
+            .iter()
+            .find(|item| item.location.ends_with(".TOKEN_A"))
+            .expect("TOKEN_A");
+        let loc_b = github
+            .iter()
+            .find(|item| item.location.ends_with(".TOKEN_B"))
+            .expect("TOKEN_B");
+        assert_eq!(loc_a.line, Some(3));
+        assert_eq!(loc_b.line, Some(4));
+        assert_ne!(loc_a.location, loc_b.location);
+        assert!(!loc_a.redacted_value.contains(&token_a[4..]));
+        assert!(!loc_b.redacted_value.contains(&token_b[4..]));
     }
 }

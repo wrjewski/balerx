@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 fn temp_dir(label: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -54,17 +55,29 @@ fn write_state(home: &Path, data: &Path) {
 }
 
 fn run(home: &Path, work: &Path, data: &Path, bin: &Path, args: &[&str]) -> std::process::Output {
-    Command::new(bin)
-        .env("HOME", home)
-        .env("USERPROFILE", home)
-        .env("XDG_DATA_HOME", data.join("unused-xdg"))
-        .env("LOCALAPPDATA", data.join("unused-local"))
-        .env("BALERX_DATA_DIR", data)
-        .env_remove("BALERX_POLICY")
-        .current_dir(work)
-        .args(args)
-        .output()
-        .expect("run balerx")
+    let mut last = None;
+    for attempt in 0..8 {
+        match Command::new(bin)
+            .env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("XDG_DATA_HOME", data.join("unused-xdg"))
+            .env("LOCALAPPDATA", data.join("unused-local"))
+            .env("BALERX_DATA_DIR", data)
+            .env_remove("BALERX_POLICY")
+            .current_dir(work)
+            .args(args)
+            .output()
+        {
+            Ok(output) => return output,
+            // Unix ETXTBSY after copying the CLI onto a fresh install path.
+            Err(error) if error.raw_os_error() == Some(26) => {
+                std::thread::sleep(Duration::from_millis(20 * (attempt + 1)));
+                last = Some(error);
+            }
+            Err(error) => panic!("run balerx: {error:?}"),
+        }
+    }
+    panic!("run balerx: {last:?}")
 }
 
 fn text(output: &std::process::Output) -> (String, String) {
@@ -348,6 +361,10 @@ fn running_install_path_is_removed_on_unix_and_printed_on_windows() {
     #[cfg(unix)]
     let bin = {
         use std::os::unix::fs::PermissionsExt;
+        fs::File::open(&dest)
+            .expect("open copied binary")
+            .sync_all()
+            .expect("sync copied binary");
         let mut permissions = fs::metadata(&dest).expect("meta").permissions();
         permissions.set_mode(0o755);
         fs::set_permissions(&dest, permissions).expect("chmod");
