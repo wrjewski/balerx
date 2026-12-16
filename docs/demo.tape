@@ -1,4 +1,4 @@
-# README demo. Run from the repository root with `balerx` on PATH:
+# README demo for Balerx scanner 0.2.0. Run from the repository root with `balerx` on PATH:
 #
 #   sudo mkdir -p /home/demo
 #   sudo cp -a docs/demo/home/. /home/demo
@@ -26,10 +26,10 @@ Type "cd /home/demo && clear" Enter
 Show
 
 Type "balerx --version" Sleep 400ms Enter
-Sleep 1.2s
+Sleep 1.5s
 
 Type "balerx scan" Sleep 300ms Enter
-Sleep 6s
+Sleep 9s
 
 Type "balerx doctor" Sleep 300ms Enter
-Sleep 3s
+Sleep 4s

@@ -1,3 +1,5 @@
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -201,20 +203,20 @@ fn setup_does_not_install_hooks_and_scan_mentions_a_missing_policy() {
     assert_eq!(settings, "{\"theme\":\"dark\"}\n");
 
     fs::remove_file(policy_file(&home)).expect("remove policy");
-    let scan = Command::new(env!("CARGO_BIN_EXE_balerx"))
+    let mut scan_command = Command::new(env!("CARGO_BIN_EXE_balerx"));
+    common::isolate_agent_discovery(&mut scan_command, &home);
+    let scan = scan_command
         .args(["scan", "--format", "text"])
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
         .env_remove("BALERX_POLICY")
         .current_dir(&work)
         .output()
         .expect("scan");
     let stderr = String::from_utf8_lossy(&scan.stderr);
     assert!(stderr.contains("No policy set yet. Run: balerx setup"));
-    let quiet = Command::new(env!("CARGO_BIN_EXE_balerx"))
+    let mut quiet_command = Command::new(env!("CARGO_BIN_EXE_balerx"));
+    common::isolate_agent_discovery(&mut quiet_command, &home);
+    let quiet = quiet_command
         .args(["scan", "--quiet"])
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
         .env_remove("BALERX_POLICY")
         .current_dir(&work)
         .output()

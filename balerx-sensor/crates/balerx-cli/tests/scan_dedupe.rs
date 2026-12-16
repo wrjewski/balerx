@@ -1,3 +1,5 @@
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -15,8 +17,15 @@ fn temp_dir(label: &str) -> PathBuf {
     dir
 }
 
+fn scanner(home: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_balerx"));
+    common::isolate_agent_discovery(&mut command, home);
+    command.env_remove("BALERX_POLICY");
+    command
+}
+
 fn scan_json(home: &Path, cwd: &Path, target: &Path) -> serde_json::Value {
-    let output = Command::new(env!("CARGO_BIN_EXE_balerx"))
+    let output = scanner(home)
         .args([
             "scan",
             target.to_str().expect("utf8 path"),
@@ -24,9 +33,6 @@ fn scan_json(home: &Path, cwd: &Path, target: &Path) -> serde_json::Value {
             "--format",
             "json",
         ])
-        .env("HOME", home)
-        .env("USERPROFILE", home)
-        .env_remove("BALERX_POLICY")
         .current_dir(cwd)
         .output()
         .expect("scan json");
@@ -116,11 +122,8 @@ fn sarif_fingerprints_are_unique_for_a_project_scan() {
     )
     .expect("claude config");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_balerx"))
+    let output = scanner(&home)
         .args(["scan", ".", "--quiet", "--format", "sarif"])
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
-        .env_remove("BALERX_POLICY")
         .current_dir(&project)
         .output()
         .expect("scan sarif");
@@ -196,11 +199,8 @@ fn two_same_pattern_secrets_in_one_file_keep_two_findings_and_fingerprints() {
         "JSON keys should have distinct lines: {json}"
     );
 
-    let output = Command::new(env!("CARGO_BIN_EXE_balerx"))
+    let output = scanner(&home)
         .args(["scan", ".", "--quiet", "--format", "sarif"])
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
-        .env_remove("BALERX_POLICY")
         .current_dir(&project)
         .output()
         .expect("scan sarif");
@@ -255,7 +255,7 @@ fn quiet_sarif_fail_on_still_exits_nonzero_and_writes_sarif() {
     let project = temp_dir("fail-on-project");
     write_project_cursor_config(&project);
 
-    let output = Command::new(env!("CARGO_BIN_EXE_balerx"))
+    let output = scanner(&home)
         .args([
             "scan",
             ".",
@@ -265,9 +265,6 @@ fn quiet_sarif_fail_on_still_exits_nonzero_and_writes_sarif() {
             "--fail-on",
             "high",
         ])
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
-        .env_remove("BALERX_POLICY")
         .current_dir(&project)
         .output()
         .expect("scan sarif fail-on");

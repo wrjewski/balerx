@@ -11,7 +11,7 @@ The scanner does not start MCP servers. It does not read your prompts. A normal 
 
 ![balerx scan demo](docs/assets/demo.gif)
 
-The clip is a fake home at `/home/demo`: a Cursor config, a Claude Code config, and an MCP server with a risky setting. `docs/demo.tape` reproduces it with [vhs](https://github.com/charmbracelet/vhs). The recording shows `balerx 0.1.4`. This tree's `balerx --version` prints `balerx 0.2.0`. The text sample below is the report shape.
+The clip is a fake home at `/home/demo`: a Cursor config, a Claude Code config, and an MCP server with a risky setting. `docs/demo.tape` reproduces it with [vhs](https://github.com/charmbracelet/vhs). The recording shows `balerx 0.2.0`.
 
 ## Privacy
 

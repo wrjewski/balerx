@@ -1,3 +1,5 @@
+mod common;
+
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -23,9 +25,8 @@ fn scan(file: &PathBuf, fail_on: Option<&str>) -> std::process::Output {
     let home = temp_dir("home");
     let work = temp_dir("work");
     let mut command = Command::new(env!("CARGO_BIN_EXE_balerx"));
+    common::isolate_agent_discovery(&mut command, &home);
     command
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
         .current_dir(&work)
         .arg("scan")
         .arg(file)

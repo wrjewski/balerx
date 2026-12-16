@@ -116,7 +116,14 @@ impl AgentDiscovery {
             }
         }
 
-        if def.binary_patterns.is_empty() && def.process_names.is_empty() {
+        // Process names do not add an agent. `BALERX_DISABLE_PROCESS_DISCOVERY=1`
+        // drops them from this probe. The live snapshot is `ProcessCollector`,
+        // which honors the same variable and only marks an agent that was
+        // already discovered. Installed binaries are still found below.
+        // Guard and policy do not call this function.
+        let ignore_process_names = crate::process::process_discovery_disabled();
+        if def.binary_patterns.is_empty() && (ignore_process_names || def.process_names.is_empty())
+        {
             return false;
         }
 

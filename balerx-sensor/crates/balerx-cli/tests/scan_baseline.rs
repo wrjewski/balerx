@@ -1,3 +1,5 @@
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -32,10 +34,10 @@ fn write_http_config(project: &Path) {
 }
 
 fn scan(home: &Path, cwd: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_balerx"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_balerx"));
+    common::isolate_agent_discovery(&mut command, home);
+    command
         .args(args)
-        .env("HOME", home)
-        .env("USERPROFILE", home)
         .env_remove("BALERX_POLICY")
         .current_dir(cwd)
         .output()

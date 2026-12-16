@@ -1,3 +1,5 @@
+mod common;
+
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -32,9 +34,9 @@ fn uncovered_agents_get_a_coverage_line_without_a_finding() {
     let json = work.join("scan.json");
     let sarif = work.join("scan.sarif");
     let html = work.join("scan.html");
-    let output = Command::new(env!("CARGO_BIN_EXE_balerx"))
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
+    let mut command = Command::new(env!("CARGO_BIN_EXE_balerx"));
+    common::isolate_agent_discovery(&mut command, &home);
+    let output = command
         .current_dir(&work)
         .args([
             "scan",

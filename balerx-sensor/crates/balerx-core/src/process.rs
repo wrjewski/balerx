@@ -46,13 +46,37 @@ fn strip_exe_suffix(name: &str) -> &str {
     }
 }
 
+/// `BALERX_DISABLE_PROCESS_DISCOVERY=1` skips the live process snapshot.
+///
+/// A running editor is not marked running, and its process name is not used
+/// as a reason to report an agent. Configuration files and installed binaries
+/// are still discovered. Guard hooks and policy checks do not read this
+/// variable. It is for tests on a machine where an editor is open. It does
+/// not hide a finding.
+#[must_use]
+pub fn process_discovery_disabled() -> bool {
+    process_discovery_disabled_value(
+        std::env::var("BALERX_DISABLE_PROCESS_DISCOVERY")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn process_discovery_disabled_value(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
 impl ProcessCollector {
     /// Snapshot running processes for agent matching.
     ///
     /// If sysinfo cannot take a snapshot, logs a warning and treats the process
     /// list as empty so `balerx scan` still emits config and secret findings.
+    /// `BALERX_DISABLE_PROCESS_DISCOVERY=1` skips the snapshot the same way.
     #[must_use]
     pub fn new() -> Self {
+        if process_discovery_disabled() {
+            return Self::without_snapshot();
+        }
         match System::new_all() {
             Ok(system) => Self {
                 system: Some(system),
@@ -62,14 +86,18 @@ impl ProcessCollector {
                     error = %error,
                     "process snapshot unavailable; treating agent processes as not running"
                 );
-                Self { system: None }
+                Self::without_snapshot()
             }
         }
     }
 
+    fn without_snapshot() -> Self {
+        Self { system: None }
+    }
+
     #[cfg(test)]
     fn empty() -> Self {
-        Self { system: None }
+        Self::without_snapshot()
     }
 
     pub fn refresh(&mut self) {
@@ -237,5 +265,14 @@ mod tests {
         let mut collector = ProcessCollector::empty();
         let names = ["cursor".to_string(), "claude".to_string()];
         assert!(collector.find_agent_processes(&names).is_empty());
+    }
+
+    #[test]
+    fn only_the_value_one_disables_process_discovery() {
+        assert!(super::process_discovery_disabled_value(Some("1")));
+        assert!(!super::process_discovery_disabled_value(None));
+        assert!(!super::process_discovery_disabled_value(Some("0")));
+        assert!(!super::process_discovery_disabled_value(Some("true")));
+        assert!(!super::process_discovery_disabled_value(Some("")));
     }
 }
