@@ -1,3 +1,5 @@
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -38,10 +40,10 @@ fn write_http_mcp(path: &Path, server: &str) {
 fn scan(home: &Path, project: &Path, extra: &[&str]) -> Output {
     let mut args = vec!["scan", ".", "--quiet", "--format", "json"];
     args.extend_from_slice(extra);
-    Command::new(env!("CARGO_BIN_EXE_balerx"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_balerx"));
+    common::isolate_agent_discovery(&mut command, home);
+    command
         .args(args)
-        .env("HOME", home)
-        .env("USERPROFILE", home)
         .env_remove("BALERX_POLICY")
         .current_dir(project)
         .output()
@@ -153,10 +155,10 @@ fn text_and_json_name_the_server_and_file() {
         "{texts:?}"
     );
 
-    let text_out = Command::new(env!("CARGO_BIN_EXE_balerx"))
+    let mut text_command = Command::new(env!("CARGO_BIN_EXE_balerx"));
+    common::isolate_agent_discovery(&mut text_command, &home);
+    let text_out = text_command
         .args(["scan", ".", "--quiet", "--format", "text"])
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
         .env_remove("BALERX_POLICY")
         .current_dir(&project)
         .output()

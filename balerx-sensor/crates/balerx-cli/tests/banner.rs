@@ -1,3 +1,5 @@
+mod common;
+
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
@@ -17,16 +19,19 @@ fn temp_dir(label: &str) -> PathBuf {
 }
 
 fn balerx(home: &std::path::Path, args: &[&str], columns: &str) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_balerx"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_balerx"));
+    command
         .args(args)
         .env("HOME", home)
         .env("USERPROFILE", home)
         .env("COLUMNS", columns)
         .env_remove("NO_COLOR")
         .env_remove("BALERX_POLICY")
-        .current_dir(home)
-        .output()
-        .expect("run balerx")
+        .current_dir(home);
+    if args.first().copied() == Some("scan") {
+        common::isolate_agent_discovery(&mut command, home);
+    }
+    command.output().expect("run balerx")
 }
 
 fn stdout_of(output: &std::process::Output) -> String {

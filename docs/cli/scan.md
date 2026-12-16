@@ -96,6 +96,12 @@ The command stays offline until both a URL and a key are set. Sign up at https:/
 
 `--activity-log` uploads Guard metadata. Tool arguments are removed before the request. `--lockfile` attaches drift to a scan upload.
 
+## Presence check
+
+`balerx scan` reports an agent when it finds a configuration file. It also reports an agent that has no configuration file when the editor is installed. On Windows that is a binary under `Program Files`, `Program Files (x86)`, or `%LOCALAPPDATA%`. For Cursor, `~/.cursor` counts as well. A snapshot of running processes then marks an already reported agent as running. The snapshot does not add an agent and does not create a finding.
+
+`BALERX_DISABLE_PROCESS_DISCOVERY=1` skips that process snapshot. Process names are not used to report an agent. Configuration files and installed binaries are still discovered, and files that are found are still scanned. Guard hooks and policy checks do not read this variable. Tests set it so an editor that is open on the machine is not part of the snapshot. They also point `APPDATA`, `LOCALAPPDATA`, `XDG_CONFIG_HOME`, `ProgramFiles`, and `ProgramFiles(x86)` at temporary directories so a developer profile or an installed `Cursor.exe` does not change the agent list. The variable does not hide a finding.
+
 ## What the rules cover
 
 Rules are compiled into `balerx-core` (`RuleId` in `crates/balerx-core/src/rules.rs`). There is no separate downloadable rule pack in this repository yet.

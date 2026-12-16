@@ -1,5 +1,7 @@
+mod common;
+
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn temp_dir(label: &str) -> PathBuf {
@@ -15,12 +17,10 @@ fn temp_dir(label: &str) -> PathBuf {
     dir
 }
 
-fn command(home: &PathBuf, work: &PathBuf) -> Command {
+fn command(home: &Path, work: &PathBuf) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_balerx"));
-    command
-        .env("HOME", home)
-        .env("USERPROFILE", home)
-        .current_dir(work);
+    common::isolate_agent_discovery(&mut command, home);
+    command.current_dir(work);
     command
 }
 

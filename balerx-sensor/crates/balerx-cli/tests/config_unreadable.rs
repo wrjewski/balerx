@@ -1,3 +1,5 @@
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -27,10 +29,8 @@ fn chmod_mode(path: &Path, mode: u32) {
 
 fn scan_command(home: &Path, work: &Path) -> Command {
     let mut command = scanner_binary(work);
-    command
-        .env("HOME", home)
-        .env("USERPROFILE", home)
-        .current_dir(work);
+    common::isolate_agent_discovery(&mut command, home);
+    command.current_dir(work);
     command
 }
 

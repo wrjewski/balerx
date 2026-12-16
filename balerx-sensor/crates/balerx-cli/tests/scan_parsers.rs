@@ -1,3 +1,5 @@
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -91,11 +93,10 @@ fn home_fixture_covers_nested_mcp_and_claude_autonomy() {
         }"#,
     );
 
-    let output = Command::new(env!("CARGO_BIN_EXE_balerx"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_balerx"));
+    common::isolate_agent_discovery(&mut command, &home);
+    let output = command
         .args(["scan", "--quiet", "--format", "json"])
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
-        .env("APPDATA", &appdata)
         .env_remove("BALERX_POLICY")
         .current_dir(&work)
         .output()
