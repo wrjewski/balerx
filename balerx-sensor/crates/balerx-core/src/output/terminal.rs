@@ -32,6 +32,14 @@ fn row(text: &str) -> String {
     format!("│ {text:<width$} │")
 }
 
+fn skipped_summary(count: usize) -> String {
+    if count == 1 {
+        "1 file skipped".to_string()
+    } else {
+        format!("{count} files skipped")
+    }
+}
+
 pub fn print_scan_result(result: &ScanResult) {
     let title = "Balerx Gate Security Scan Results";
     let pad = INNER.saturating_sub(title.len());
@@ -95,6 +103,9 @@ pub fn print_scan_result(result: &ScanResult) {
         "{}",
         row(&format!("Low:             {}", result.summary.low_count))
     );
+    if result.summary.skipped > 0 {
+        println!("{}", row(&skipped_summary(result.summary.skipped)));
+    }
     println!("{}\n", bar('╰', '─', '╯'));
 
     if !result.agents.is_empty() {
@@ -165,7 +176,7 @@ fn print_finding(finding: &Finding) {
 
 #[cfg(test)]
 mod tests {
-    use super::{bar, row};
+    use super::{bar, row, skipped_summary};
 
     #[test]
     fn report_borders_share_one_width() {
@@ -176,5 +187,12 @@ mod tests {
         assert_eq!(top.chars().count(), risk.chars().count());
         assert_eq!(risk.chars().count(), foot.chars().count());
         assert_eq!(foot.chars().count(), line.chars().count());
+    }
+
+    #[test]
+    fn skipped_summary_uses_singular_for_one_file() {
+        assert_eq!(skipped_summary(1), "1 file skipped");
+        assert_eq!(skipped_summary(0), "0 files skipped");
+        assert_eq!(skipped_summary(2), "2 files skipped");
     }
 }

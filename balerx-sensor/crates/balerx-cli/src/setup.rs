@@ -4,8 +4,8 @@ use anyhow::{Context, Result};
 use balerx_core::guard::{AgentType, HookInstaller};
 use balerx_core::policy::{Condition, Policy, PolicyAction};
 use balerx_core::policy_setup::{
-    self, choices_from_policy, policy_from_choices, preset_choices, to_yaml, ChecklistItem,
-    ItemChoice, SetupPreset,
+    self, choices_from_policy, policy_from_choices, policy_from_preset, preset_choices, to_yaml,
+    ChecklistItem, ItemChoice, SetupPreset,
 };
 use clap::{Args, ValueEnum};
 use dialoguer::theme::{ColorfulTheme, SimpleTheme};
@@ -41,7 +41,7 @@ impl From<CliPreset> for SetupPreset {
 
 #[derive(Debug, Args, Clone)]
 pub struct SetupArgs {
-    /// Write strict, balanced, or minimal without the checklist. An existing file requires --replace.
+    /// Write strict, balanced, or minimal without the checklist. Balanced and strict write timeout 250ms. Strict writes `fail_open` false. An existing file requires --replace.
     #[arg(long, value_enum)]
     pub preset: Option<CliPreset>,
 
@@ -92,10 +92,7 @@ pub fn run(args: &SetupArgs, no_color: bool, mode: Mode) -> Result<()> {
         } else {
             None
         };
-        policy_from_choices(
-            &preset_choices(preset.unwrap_or(SetupPreset::Balanced)),
-            preserve,
-        )
+        policy_from_preset(preset.unwrap_or(SetupPreset::Balanced), preserve)
     } else {
         let choices = match (&existing, mode) {
             (Some(policy), Mode::Edit) => choices_from_policy(policy),
@@ -132,6 +129,11 @@ pub fn run(args: &SetupArgs, no_color: bool, mode: Mode) -> Result<()> {
         "fail_open is {} and timeout_ms is {}.",
         policy.global.fail_open, policy.global.timeout_ms
     );
+    if policy.global.timeout_ms < 250 {
+        println!(
+            "timeout_ms is below 250. New balanced and strict files use 250 so a padded command over 256KB does not time out under load. Set timeout_ms: 250, or run balerx setup --preset balanced --replace after reviewing the backup."
+        );
+    }
     if tty && !explicit {
         for note in policy_setup::unsupported() {
             println!("Not in the checklist: {note}");
@@ -203,6 +205,8 @@ fn condition_line(condition: &Condition) -> String {
     match condition {
         Condition::PathPattern { pattern } => format!("path_pattern {pattern}"),
         Condition::CommandPattern { pattern } => format!("command_pattern {pattern}"),
+        Condition::CommandShape { shape } => format!("command_shape {shape:?}"),
+        Condition::Unknown => "unknown condition (ignored)".to_string(),
         Condition::ServerAllowlist { servers } => {
             format!("server_allowlist {}", servers.join(", "))
         }

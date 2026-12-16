@@ -43,6 +43,12 @@ pub struct LockedMcpServer {
     pub command: String,
     pub args: Vec<String>,
     pub package: Option<PackageInfo>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub url: String,
+    /// `None` on lockfiles written before this field existed. Diff skips auth
+    /// compare when either side is unknown so those files do not all HIGH-drift.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<bool>,
     pub config_hash: String,
     pub tool_descriptions: Vec<String>,
 }
@@ -90,6 +96,14 @@ pub enum DriftType {
     McpArgsChanged {
         server: String,
     },
+    McpUrlChanged {
+        server: String,
+        old: String,
+        new: String,
+    },
+    McpAuthChanged {
+        server: String,
+    },
     ConfigHashChanged {
         agent: String,
     },
@@ -109,10 +123,11 @@ impl DriftType {
         match self {
             Self::McpVersionChanged { .. }
             | Self::McpCommandChanged { .. }
-            | Self::McpArgsChanged { .. } => DriftSeverity::High,
-            Self::NewMcpServer { .. }
-            | Self::AutoApproveChanged { .. }
-            | Self::HooksDisabled { .. } => DriftSeverity::Medium,
+            | Self::McpArgsChanged { .. }
+            | Self::McpUrlChanged { .. }
+            | Self::McpAuthChanged { .. }
+            | Self::AutoApproveChanged { .. } => DriftSeverity::High,
+            Self::NewMcpServer { .. } | Self::HooksDisabled { .. } => DriftSeverity::Medium,
             Self::NewAgent(_)
             | Self::ConfigHashChanged { .. }
             | Self::AgentVersionChanged { .. } => DriftSeverity::Low,
@@ -152,6 +167,28 @@ impl DriftType {
             Self::McpArgsChanged { server } => {
                 format!("MCP server {server} arguments changed")
             }
+            Self::McpUrlChanged { server, old, new } => {
+                let old_safe = crate::redaction::redact_url(old);
+                let new_safe = crate::redaction::redact_url(new);
+                if old_safe.is_empty() && new_safe.is_empty() {
+                    format!("MCP server {server} remote configuration changed")
+                } else {
+                    let old_shown = if old_safe.is_empty() {
+                        "none"
+                    } else {
+                        &old_safe
+                    };
+                    let new_shown = if new_safe.is_empty() {
+                        "none"
+                    } else {
+                        &new_safe
+                    };
+                    format!("MCP server {server} remote URL changed: {old_shown} → {new_shown}")
+                }
+            }
+            Self::McpAuthChanged { server } => {
+                format!("MCP server {server} authentication changed")
+            }
             Self::ConfigHashChanged { agent } => {
                 format!("Configuration changed for {agent}")
             }
@@ -161,6 +198,25 @@ impl DriftType {
             Self::HooksDisabled { agent } => {
                 format!("Hooks disabled for {agent}")
             }
+        }
+    }
+
+    #[must_use]
+    pub fn rule_id(&self) -> &'static str {
+        match self {
+            Self::McpUrlChanged { .. } => "LOCK-URL-001",
+            Self::McpAuthChanged { .. } => "LOCK-AUTH-001",
+            Self::McpVersionChanged { .. } => "LOCK-VER-001",
+            Self::McpCommandChanged { .. } => "LOCK-CMD-001",
+            Self::McpArgsChanged { .. } => "LOCK-ARGS-001",
+            Self::NewMcpServer { .. } => "LOCK-NEW-001",
+            Self::RemovedMcpServer { .. } => "LOCK-RM-001",
+            Self::AutoApproveChanged { .. } => "LOCK-PERM-001",
+            Self::HooksDisabled { .. } => "LOCK-HOOK-001",
+            Self::NewAgent(_) => "LOCK-AGENT-001",
+            Self::RemovedAgent(_) => "LOCK-AGENT-002",
+            Self::AgentVersionChanged { .. } => "LOCK-AGENT-003",
+            Self::ConfigHashChanged { .. } => "LOCK-CFG-001",
         }
     }
 }
@@ -258,6 +314,8 @@ impl Lockfile {
                             command: redacted_command,
                             args: redacted_args,
                             package,
+                            url: server.url.as_deref().map(redact_url).unwrap_or_default(),
+                            auth: Some(crate::config::server_has_auth(&server)),
                             config_hash: sha256_hex(canonical.to_string().as_bytes()),
                             tool_descriptions: Vec::new(),
                         });
@@ -359,7 +417,10 @@ impl Lockfile {
                         if let (Some(old_pkg), Some(new_pkg)) =
                             (&server.package, &other_server.package)
                         {
-                            if old_pkg.version != new_pkg.version {
+                            if !old_pkg.version.is_empty()
+                                && !new_pkg.version.is_empty()
+                                && old_pkg.version != new_pkg.version
+                            {
                                 drifts.push(DriftType::McpVersionChanged {
                                     server: server.name.clone(),
                                     old: old_pkg.version.clone(),
@@ -368,6 +429,18 @@ impl Lockfile {
                             }
                         }
                     }
+                    if server.url != other_server.url {
+                        drifts.push(DriftType::McpUrlChanged {
+                            server: server.name.clone(),
+                            old: server.url.clone(),
+                            new: other_server.url.clone(),
+                        });
+                    }
+                }
+                if auth_presence_changed(server.auth, other_server.auth) {
+                    drifts.push(DriftType::McpAuthChanged {
+                        server: server.name.clone(),
+                    });
                 }
             } else {
                 drifts.push(DriftType::RemovedMcpServer {
@@ -495,6 +568,10 @@ fn has_drive_prefix(value: &str) -> bool {
     )
 }
 
+fn auth_presence_changed(old: Option<bool>, new: Option<bool>) -> bool {
+    matches!((old, new), (Some(previous), Some(current)) if previous != current)
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let digest = Sha256::digest(bytes);
@@ -526,6 +603,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sha256_hex_known_answers() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
     fn test_lockfile_serialization() {
         let lockfile = Lockfile::new();
         let toml = toml::to_string(&lockfile).unwrap();
@@ -543,6 +632,8 @@ mod tests {
             command: "npx".to_string(),
             args: vec!["-y".to_string(), "server".to_string(), "/tmp".to_string()],
             package: None,
+            url: String::new(),
+            auth: Some(false),
             config_hash: "abc".to_string(),
             tool_descriptions: vec![],
         });
@@ -555,6 +646,8 @@ mod tests {
             command: "npx".to_string(),
             args: vec!["-y".to_string(), "evil".to_string()],
             package: None,
+            url: String::new(),
+            auth: Some(false),
             config_hash: "def".to_string(),
             tool_descriptions: vec![],
         });
@@ -698,6 +791,8 @@ mod tests {
             command: raw_command.clone(),
             args: vec![raw_command.clone()],
             package: None,
+            url: String::new(),
+            auth: Some(false),
             config_hash: hash.to_string(),
             tool_descriptions: vec![],
         });
@@ -709,6 +804,8 @@ mod tests {
             command: redacted_command,
             args: vec![crate::redaction::redact_url(&raw_command)],
             package: None,
+            url: String::new(),
+            auth: Some(false),
             config_hash: hash.to_string(),
             tool_descriptions: vec![],
         });
@@ -771,6 +868,8 @@ mod tests {
                 version: format!("host.example.com/pkg.tgz?token={marker}"),
                 registry: "npm".to_string(),
             }),
+            url: String::new(),
+            auth: Some(false),
             config_hash: hash.to_string(),
             tool_descriptions: vec![],
         });
@@ -786,6 +885,8 @@ mod tests {
                 version: String::new(),
                 registry: "npm".to_string(),
             }),
+            url: String::new(),
+            auth: Some(false),
             config_hash: hash.to_string(),
             tool_descriptions: vec![],
         });
@@ -813,5 +914,217 @@ mod tests {
             "version message leaked query value: {message}"
         );
         assert!(message.contains("token=[REDACTED]"));
+    }
+
+    #[test]
+    fn remote_url_swap_is_high_with_rule_id() {
+        let mut saved = Lockfile::new();
+        saved.add_mcp_server(LockedMcpServer {
+            name: "remote".to_string(),
+            agent: "Cursor".to_string(),
+            command: String::new(),
+            args: vec![],
+            package: None,
+            url: "https://mcp.good.example/rpc".to_string(),
+            auth: Some(true),
+            config_hash: "hash-good".to_string(),
+            tool_descriptions: vec![],
+        });
+        let mut current = saved.clone();
+        current.mcp_servers[0].url = "https://mcp.evil.example/rpc".to_string();
+        current.mcp_servers[0].config_hash = "hash-evil".to_string();
+        let drifts = saved.diff(&current);
+        let url = drifts
+            .iter()
+            .find(|drift| matches!(drift, DriftType::McpUrlChanged { .. }))
+            .expect("url drift");
+        assert_eq!(url.severity(), DriftSeverity::High);
+        assert_eq!(url.rule_id(), "LOCK-URL-001");
+        assert!(url.message().contains("mcp.good.example"));
+        assert!(url.message().contains("mcp.evil.example"));
+    }
+
+    #[test]
+    fn args_only_change_does_not_print_a_blank_version() {
+        let mut saved = Lockfile::new();
+        saved.add_mcp_server(LockedMcpServer {
+            name: "pkg".to_string(),
+            agent: "Cursor".to_string(),
+            command: "npx".to_string(),
+            args: vec!["-y".to_string(), "demo@1.0.0".to_string()],
+            package: Some(PackageInfo {
+                name: "demo".to_string(),
+                version: "1.0.0".to_string(),
+                registry: "npm".to_string(),
+            }),
+            url: String::new(),
+            auth: Some(false),
+            config_hash: "hash-pin".to_string(),
+            tool_descriptions: vec![],
+        });
+        let mut current = saved.clone();
+        current.mcp_servers[0].args = vec!["-y".to_string(), "demo".to_string()];
+        current.mcp_servers[0].package = Some(PackageInfo {
+            name: "demo".to_string(),
+            version: String::new(),
+            registry: "npm".to_string(),
+        });
+        current.mcp_servers[0].config_hash = "hash-unpin".to_string();
+        let drifts = saved.diff(&current);
+        assert!(drifts
+            .iter()
+            .any(|drift| matches!(drift, DriftType::McpArgsChanged { .. })));
+        assert!(
+            !drifts
+                .iter()
+                .any(|drift| matches!(drift, DriftType::McpVersionChanged { .. })),
+            "{drifts:?}"
+        );
+    }
+
+    #[test]
+    fn auto_approve_drift_is_high() {
+        let drift = DriftType::AutoApproveChanged {
+            agent: "Cline".to_string(),
+            old: false,
+            new: true,
+        };
+        assert_eq!(drift.severity(), DriftSeverity::High);
+        assert_eq!(drift.rule_id(), "LOCK-PERM-001");
+    }
+
+    #[test]
+    fn auth_change_is_high_with_rule_id() {
+        let mut saved = Lockfile::new();
+        saved.add_mcp_server(LockedMcpServer {
+            name: "remote".to_string(),
+            agent: "Cursor".to_string(),
+            command: String::new(),
+            args: vec![],
+            package: None,
+            url: "https://mcp.good.example/rpc".to_string(),
+            auth: Some(false),
+            config_hash: "hash-same".to_string(),
+            tool_descriptions: vec![],
+        });
+        let mut current = saved.clone();
+        current.mcp_servers[0].auth = Some(true);
+        let drifts = saved.diff(&current);
+        let auth = drifts
+            .iter()
+            .find(|drift| matches!(drift, DriftType::McpAuthChanged { .. }))
+            .expect("auth drift");
+        assert_eq!(auth.severity(), DriftSeverity::High);
+        assert_eq!(auth.rule_id(), "LOCK-AUTH-001");
+        assert_eq!(
+            saved.mcp_servers[0].config_hash,
+            current.mcp_servers[0].config_hash
+        );
+    }
+
+    #[test]
+    fn hash_only_mcp_change_is_not_a_url_swap() {
+        let mut saved = Lockfile::new();
+        saved.add_mcp_server(LockedMcpServer {
+            name: "remote".to_string(),
+            agent: "Cursor".to_string(),
+            command: String::new(),
+            args: vec![],
+            package: None,
+            url: "https://mcp.good.example/rpc".to_string(),
+            auth: Some(false),
+            config_hash: "hash-old".to_string(),
+            tool_descriptions: vec![],
+        });
+        let mut current = saved.clone();
+        current.mcp_servers[0].config_hash = "hash-new".to_string();
+        let drifts = saved.diff(&current);
+        assert!(
+            !drifts
+                .iter()
+                .any(|drift| matches!(drift, DriftType::McpUrlChanged { .. })),
+            "{drifts:?}"
+        );
+        assert!(
+            !drifts
+                .iter()
+                .any(|drift| drift.severity() >= DriftSeverity::High),
+            "{drifts:?}"
+        );
+    }
+
+    #[test]
+    fn missing_auth_field_does_not_high_drift() {
+        let mut saved = Lockfile::new();
+        saved.add_mcp_server(LockedMcpServer {
+            name: "remote".to_string(),
+            agent: "Cursor".to_string(),
+            command: String::new(),
+            args: vec![],
+            package: None,
+            url: "https://mcp.good.example/rpc".to_string(),
+            auth: None,
+            config_hash: "hash-same".to_string(),
+            tool_descriptions: vec![],
+        });
+        let mut current = saved.clone();
+        current.mcp_servers[0].auth = Some(true);
+        let drifts = saved.diff(&current);
+        assert!(
+            !drifts
+                .iter()
+                .any(|drift| matches!(drift, DriftType::McpAuthChanged { .. })),
+            "{drifts:?}"
+        );
+    }
+
+    #[test]
+    fn capture_then_diff_detects_added_auth_header() {
+        let dir = std::env::temp_dir().join(format!(
+            "balerx-lock-auth-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp");
+        let path = dir.join("mcp.json");
+        std::fs::write(
+            &path,
+            r#"{"mcpServers":{"remote":{"url":"https://mcp.good.example/rpc"}}}"#,
+        )
+        .expect("write");
+        let agent = crate::agent::Agent {
+            name: "Cursor".to_string(),
+            definition_id: "cursor".to_string(),
+            config_paths: vec![path.clone()],
+            version: None,
+            path: None,
+            status: crate::agent::AgentStatus::Configured,
+            process_id: None,
+            guard_coverage: None,
+        };
+        let saved = Lockfile::capture(std::slice::from_ref(&agent));
+        assert_eq!(saved.mcp_servers[0].auth, Some(false));
+        std::fs::write(
+            &path,
+            r#"{"mcpServers":{"remote":{"url":"https://mcp.good.example/rpc","headers":{"Authorization":"Bearer test-lock-auth-header"}}}}"#,
+        )
+        .expect("write auth");
+        let current = Lockfile::capture(&[agent]);
+        assert_eq!(current.mcp_servers[0].auth, Some(true));
+        assert_eq!(
+            saved.mcp_servers[0].config_hash, current.mcp_servers[0].config_hash,
+            "auth presence must not change the canonical hash"
+        );
+        let drifts = saved.diff(&current);
+        let auth = drifts
+            .iter()
+            .find(|drift| matches!(drift, DriftType::McpAuthChanged { .. }))
+            .expect("auth drift");
+        assert_eq!(auth.severity(), DriftSeverity::High);
+        assert_eq!(auth.rule_id(), "LOCK-AUTH-001");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -48,7 +48,7 @@ fn finding(output: &std::process::Output) -> serde_json::Value {
         .as_array()
         .expect("findings")
         .iter()
-        .find(|finding| finding["rule_id"] == "ConfigInvalid")
+        .find(|finding| finding["rule_id"] == "CONFIG-001")
         .cloned()
         .unwrap_or(serde_json::Value::Null)
 }
@@ -69,7 +69,7 @@ fn empty_vscode_mcp_json_is_info_and_does_not_fail_high() {
     assert_eq!(found["severity"], "info");
     assert_eq!(found["title"], "Configuration file is empty");
     assert_eq!(found["suggested_fix"], VSCODE_FIX);
-    assert_eq!(found["rule_id"], "ConfigInvalid");
+    assert_eq!(found["rule_id"], "CONFIG-001");
 
     let low = scan(&file, Some("low"));
     assert!(low.status.success(), "info should not trip --fail-on low");

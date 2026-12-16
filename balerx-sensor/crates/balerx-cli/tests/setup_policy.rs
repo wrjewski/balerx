@@ -44,7 +44,7 @@ fn non_tty_setup_writes_balanced_without_prompting() {
     let text = fs::read_to_string(policy_file(&home)).expect("policy");
     let policy: serde_yaml::Value = serde_yaml::from_str(&text).expect("yaml");
     assert_eq!(policy["global"]["fail_open"].as_bool(), Some(true));
-    assert_eq!(policy["global"]["timeout_ms"].as_i64(), Some(50));
+    assert_eq!(policy["global"]["timeout_ms"].as_i64(), Some(250));
     let rules = policy["rules"].as_sequence().expect("rules");
     assert!(rules
         .iter()
@@ -86,6 +86,16 @@ fn presets_write_distinct_yaml_and_policy_init_matches_setup() {
         );
         let text = fs::read_to_string(policy_file(&home)).expect("policy");
         let policy: serde_yaml::Value = serde_yaml::from_str(&text).expect("yaml");
+        if preset == "strict" {
+            assert_eq!(policy["global"]["fail_open"].as_bool(), Some(false));
+            assert_eq!(policy["global"]["timeout_ms"].as_i64(), Some(250));
+        } else if preset == "balanced" {
+            assert_eq!(policy["global"]["fail_open"].as_bool(), Some(true));
+            assert_eq!(policy["global"]["timeout_ms"].as_i64(), Some(250));
+        } else {
+            assert_eq!(policy["global"]["fail_open"].as_bool(), Some(true));
+            assert_eq!(policy["global"]["timeout_ms"].as_i64(), Some(50));
+        }
         assert_eq!(
             rule(&policy, "deny_ssh_keys")["enabled"].as_bool(),
             Some(secret_on)
@@ -224,8 +234,15 @@ fn setup_does_not_install_hooks_and_scan_mentions_a_missing_policy() {
         "{}",
         String::from_utf8_lossy(&install.stderr)
     );
+    let install_out = String::from_utf8_lossy(&install.stdout);
+    let install_err = String::from_utf8_lossy(&install.stderr);
     assert!(
-        String::from_utf8_lossy(&install.stderr).contains("No policy set yet. Run: balerx setup")
+        install_out.contains("No policy set yet. Run: balerx setup"),
+        "setup hint should print first on stdout:\n{install_out}\n{install_err}"
+    );
+    assert!(
+        !install_err.contains("No policy set yet"),
+        "setup hint should not look like an install error:\n{install_err}"
     );
     let _ = fs::remove_dir_all(home);
     let _ = fs::remove_dir_all(work);

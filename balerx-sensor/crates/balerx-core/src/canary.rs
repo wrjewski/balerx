@@ -484,7 +484,7 @@ pub fn synthetic_aws_example_access_key() -> String {
 /// Labeled canary access-key shape. Not an account.
 #[must_use]
 pub fn synthetic_aws_canary_access_key() -> String {
-    pieces(&["AKIA", "IOSFODNN7", "CANARY"])
+    pieces(&["AKIA", "IOSFODNN7", "CANARYX"])
 }
 
 /// AWS documentation example secret-key shape. Not an account.

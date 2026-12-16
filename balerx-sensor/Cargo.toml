@@ -1,27 +1,24 @@
 [workspace]
-members = [
-    "crates/balerx-core",
-    "crates/balerx-cli",
-]
+members = ["crates/balerx-core", "crates/balerx-cli"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.8"
+version = "0.2.0"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.95"
 license = "Apache-2.0"
 repository = "https://github.com/wrjewski/balerx"
 
 [workspace.dependencies]
 # CLI and output
-clap = { version = "=4.4.18", features = ["derive", "cargo"] }
+clap = { version = "=4.6.10", features = ["derive", "cargo"] }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 serde_yaml = "0.9"
-toml = "0.8"
+toml = "1.2"
 
 # Cross-platform system info
-sysinfo = "0.32"
+sysinfo = "0.40"
 
 # Logging
 tracing = "0.1.44"
@@ -29,19 +26,18 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 
 # Error handling
 anyhow = "1.0"
-thiserror = "1.0"
+thiserror = "2.0"
 
 # Dates and times
 chrono = { version = "0.4", features = ["serde", "clock"] }
-sha2 = "0.10"
+sha2 = "0.11"
 
 # UUIDs
-uuid = { version = "=1.10.0", features = ["v4", "v7", "serde"] }
+uuid = { version = "=1.29.3", features = ["v4", "v7", "serde"] }
 
 # Regex for secret detection
 regex = "1.11"
-fancy-regex = "0.14"
-once_cell = "1.20"
+fancy-regex = "0.21"
 
 # HTML templating
 askama = "0.12"
@@ -49,11 +45,15 @@ askama = "0.12"
 # File system
 walkdir = "2.5"
 glob = "0.3"
-dirs = "5.0"
+dirs = "7.0"
 hostname = "0.4"
-# 3.2 keeps rustls with webpki-roots 1.x (RUSTSEC-2026-0381) and rustc 1.71.
-ureq = { version = "=3.2.1", default-features = false, features = ["rustls", "json", "gzip"] }
-dialoguer = { version = "=0.11.0", default-features = false }
+# 3.5.2 keeps rustls with webpki-roots 1.x (RUSTSEC-2026-0381).
+ureq = { version = "=3.6.0", default-features = false, features = [
+    "rustls",
+    "json",
+    "gzip",
+] }
+dialoguer = { version = "=0.12.1", default-features = false }
 # Safe terminal width. Unix uses rustix; Windows uses windows-sys, already in the lockfile.
 terminal_size = "=0.4.4"
 

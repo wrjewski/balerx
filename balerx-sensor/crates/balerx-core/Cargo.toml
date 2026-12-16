@@ -18,7 +18,6 @@ chrono.workspace = true
 uuid.workspace = true
 regex.workspace = true
 fancy-regex.workspace = true
-once_cell.workspace = true
 sysinfo.workspace = true
 walkdir.workspace = true
 glob.workspace = true

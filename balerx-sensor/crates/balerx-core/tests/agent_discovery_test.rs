@@ -16,6 +16,32 @@ fn test_builtin_agent_definitions() {
     assert_eq!(cursor.name, "Cursor");
     assert_eq!(cursor.vendor, "Anysphere");
     assert!(!cursor.config_paths.is_empty(), "Should have config paths");
+
+    for id in [
+        "opencode",
+        "copilot-cli",
+        "kiro",
+        "amazon-q",
+        "zed",
+        "goose",
+    ] {
+        assert!(
+            definitions.iter().any(|definition| definition.id == id),
+            "missing agent {id}"
+        );
+    }
+    let cline = definitions
+        .iter()
+        .find(|d| d.id == "cline")
+        .expect("Cline definition");
+    assert_eq!(cline.name, "Cline");
+    assert_eq!(cline.vendor, "Cline");
+    let roo = definitions
+        .iter()
+        .find(|d| d.id == "roo-code")
+        .expect("Roo definition");
+    assert_eq!(roo.name, "Roo Code");
+    assert_ne!(cline.name, roo.name);
 }
 
 #[test]

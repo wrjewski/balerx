@@ -57,7 +57,7 @@ fn self_update_without_check_prints_the_install_command() {
     assert_eq!(text, stdout(&["self-update", "--no-color"]));
 
     let rejected = run(&["self-update", "--json"], false);
-    assert_eq!(rejected.status.code(), Some(2));
+    assert_eq!(rejected.status.code(), Some(64));
     let stderr = String::from_utf8_lossy(&rejected.stderr);
     assert!(stderr.contains("--check"));
     assert_eq!(rejected.stdout, b"");

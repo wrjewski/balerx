@@ -122,8 +122,8 @@ impl ActivityLog {
             .lines()
             .filter_map(|line| serde_json::from_str(line).ok())
             .filter(|event: &ActivityEvent| {
-                let agent_match = agent.map_or(true, |a| event.agent == a);
-                let type_match = event_type.map_or(true, |t| event.event_type == t);
+                let agent_match = agent.is_none_or(|a| event.agent == a);
+                let type_match = event_type.is_none_or(|t| event.event_type == t);
                 agent_match && type_match
             })
             .take(limit)

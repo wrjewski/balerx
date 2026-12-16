@@ -3,8 +3,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::agent::Agent;
+use crate::discovery::config_file_key;
 use crate::redaction::redact_evidence_value;
 use crate::rules::RuleId;
+use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanResult {
@@ -36,6 +38,8 @@ pub struct ScanSummary {
     pub medium_count: usize,
     pub low_count: usize,
     pub info_count: usize,
+    #[serde(default)]
+    pub skipped: usize,
 }
 
 impl ScanSummary {
@@ -117,6 +121,7 @@ impl ScanResult {
                 medium_count: 0,
                 low_count: 0,
                 info_count: 0,
+                skipped: 0,
             },
             agents: Vec::new(),
             findings: Vec::new(),
@@ -129,6 +134,17 @@ impl ScanResult {
     }
 
     pub fn add_finding(&mut self, finding: Finding) {
+        let duplicate = self.findings.iter().any(|existing| {
+            existing.rule_id == finding.rule_id
+                && existing.title == finding.title
+                && existing.line == finding.line
+                && existing.evidence_locator() == finding.evidence_locator()
+                && config_file_key(Path::new(&existing.affected_resource))
+                    == config_file_key(Path::new(&finding.affected_resource))
+        });
+        if duplicate {
+            return;
+        }
         match finding.severity {
             FindingSeverity::Critical => self.summary.critical_count += 1,
             FindingSeverity::High => self.summary.high_count += 1,
@@ -136,17 +152,9 @@ impl ScanResult {
             FindingSeverity::Low => self.summary.low_count += 1,
             FindingSeverity::Info => self.summary.info_count += 1,
         }
-        let duplicate = self.findings.iter().any(|existing| {
-            existing.rule_id == finding.rule_id
-                && existing.affected_resource == finding.affected_resource
-                && existing.title == finding.title
-                && existing.evidence == finding.evidence
-        });
-        if duplicate {
-            return;
-        }
         self.findings.push(finding);
         self.summary.findings_count = self.findings.len();
+        self.recount_skipped();
         self.recalculate_risk_score();
     }
 
@@ -180,7 +188,16 @@ impl ScanResult {
             }
         }
         self.summary.findings_count = self.findings.len();
+        self.recount_skipped();
         self.recalculate_risk_score();
+    }
+
+    fn recount_skipped(&mut self) {
+        self.summary.skipped = self
+            .findings
+            .iter()
+            .filter(|finding| finding.rule_id == RuleId::ConfigUnreadable)
+            .count();
     }
 }
 
@@ -221,6 +238,20 @@ impl Finding {
     pub fn with_line(mut self, line: u32) -> Self {
         self.line = Some(line);
         self
+    }
+
+    /// Non-secret identity from evidence: JSON key path, or MCP server name.
+    #[must_use]
+    pub fn evidence_locator(&self) -> &str {
+        self.evidence
+            .get("location")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| {
+                self.evidence
+                    .get("server_name")
+                    .and_then(serde_json::Value::as_str)
+            })
+            .unwrap_or("")
     }
 
     #[must_use]
@@ -325,5 +356,117 @@ fn os_version() -> String {
                     })
             })
             .unwrap_or_else(|| "Linux (unknown version)".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn unique_root(label: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "balerx-finding-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).expect("dir");
+        root
+    }
+
+    fn unread(resource: impl Into<String>) -> Finding {
+        Finding::new(
+            RuleId::ConfigUnreadable,
+            FindingSeverity::Info,
+            "Configuration file could not be read",
+            "The scanner could not read this file, so it was not checked.",
+        )
+        .with_resource(resource)
+    }
+
+    #[test]
+    fn path_aliases_of_the_same_file_count_as_one_finding() {
+        let root = unique_root("alias");
+        let file = root.join(".mcp.json");
+        fs::write(&file, "{}").expect("file");
+        let dotted = root.join(".").join(".mcp.json");
+        let mut result = ScanResult::new();
+        result.add_finding(unread(file.to_string_lossy().into_owned()));
+        result.add_finding(unread(dotted.to_string_lossy().into_owned()));
+        assert_eq!(result.summary.findings_count, 1);
+        assert_eq!(result.summary.info_count, 1);
+        assert_eq!(result.findings.len(), 1);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_duplicate_does_not_inflate_severity_counts() {
+        let mut result = ScanResult::new();
+        result.add_finding(unread("/tmp/balerx-one.json"));
+        result.add_finding(unread("/tmp/balerx-one.json"));
+        assert_eq!(result.summary.findings_count, 1);
+        assert_eq!(result.summary.info_count, 1);
+    }
+
+    fn github_secret(resource: &str, line: u32, json_key: &str, rule: RuleId) -> Finding {
+        Finding::new(
+            rule,
+            FindingSeverity::High,
+            "Secret found: GitHub Token",
+            "Found GitHub Token in configuration file",
+        )
+        .with_resource(resource)
+        .with_line(line)
+        .with_evidence(&serde_json::json!({
+            "location": json_key,
+            "redacted_value": "ghp_***REDACTED***"
+        }))
+    }
+
+    #[test]
+    fn findings_that_differ_only_by_file_line_rule_or_json_key_stay_distinct() {
+        let file_a = "/tmp/balerx-finding-a/.mcp.json";
+        let file_b = "/tmp/balerx-finding-b/.mcp.json";
+        let mut result = ScanResult::new();
+        result.add_finding(github_secret(file_a, 4, "env.TOKEN_A", RuleId::SecretInEnv));
+        result.add_finding(github_secret(file_b, 4, "env.TOKEN_A", RuleId::SecretInEnv));
+        result.add_finding(github_secret(file_a, 5, "env.TOKEN_A", RuleId::SecretInEnv));
+        result.add_finding(github_secret(
+            file_a,
+            4,
+            "env.TOKEN_A",
+            RuleId::SecretInConfig,
+        ));
+        result.add_finding(github_secret(file_a, 4, "env.TOKEN_B", RuleId::SecretInEnv));
+        assert_eq!(result.summary.findings_count, 5);
+        assert_eq!(result.findings.len(), 5);
+    }
+
+    #[test]
+    fn path_alias_of_the_same_secret_still_collapses() {
+        let root = unique_root("secret-alias");
+        let file = root.join(".mcp.json");
+        fs::write(&file, "{}").expect("file");
+        let dotted = root.join(".").join(".mcp.json");
+        let mut result = ScanResult::new();
+        result.add_finding(github_secret(
+            &file.to_string_lossy(),
+            4,
+            "env.TOKEN_A",
+            RuleId::SecretInEnv,
+        ));
+        result.add_finding(github_secret(
+            &dotted.to_string_lossy(),
+            4,
+            "env.TOKEN_A",
+            RuleId::SecretInEnv,
+        ));
+        assert_eq!(result.summary.findings_count, 1);
+        assert_eq!(result.findings.len(), 1);
+        fs::remove_dir_all(&root).ok();
     }
 }

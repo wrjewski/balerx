@@ -55,9 +55,25 @@ impl McpConfig {
             return Self::empty();
         };
         let mut servers = HashMap::new();
-        for key in ["mcpServers", "servers", "mcp_servers"] {
+        for key in [
+            "mcpServers",
+            "servers",
+            "mcp_servers",
+            "context_servers",
+            "extensions",
+        ] {
             if let Some(table) = map.get(key).and_then(Value::as_object) {
                 insert_server_map(&mut servers, table);
+            }
+        }
+        if let Some(mcp) = map.get("mcp") {
+            collect_mcp_block(&mut servers, mcp);
+        }
+        if let Some(projects) = map.get("projects").and_then(Value::as_object) {
+            for (project, entry) in projects {
+                if let Some(table) = entry.get("mcpServers").and_then(Value::as_object) {
+                    insert_server_map_named(&mut servers, table, project);
+                }
             }
         }
         Self {
@@ -136,10 +152,7 @@ pub fn inspect_contents(path: &Path, content: &str) -> InspectedConfig {
         };
     }
     if ext == "yaml" || ext == "yml" {
-        return InspectedConfig {
-            mcp: None,
-            issues: Vec::new(),
-        };
+        return inspect_yaml(content);
     }
     if ext == "toml" {
         return inspect_toml(path, content);
@@ -163,6 +176,7 @@ fn inspect_json(content: &str, value: &Value) -> InspectedConfig {
     let mcp = McpConfig::from_json(value);
     let mut issues = mcp.find_issues();
     issues.extend(claude_permission_issues(value));
+    issues.extend(auto_approve_issues(value));
     stamp_lines(content, &mut issues);
     InspectedConfig {
         mcp: Some(mcp),
@@ -269,12 +283,29 @@ fn inspect_toml(path: &Path, content: &str) -> InspectedConfig {
     }
 }
 
+fn inspect_yaml(content: &str) -> InspectedConfig {
+    match serde_yaml::from_str::<Value>(content) {
+        Ok(value) => {
+            let mut inspected = inspect_json(content, &value);
+            if inspected
+                .mcp
+                .as_ref()
+                .is_none_or(|mcp| mcp.mcp_servers.is_empty())
+            {
+                inspected.mcp = None;
+            }
+            inspected
+        }
+        Err(_) => InspectedConfig {
+            mcp: None,
+            issues: Vec::new(),
+        },
+    }
+}
+
 fn claude_permission_issues(value: &Value) -> Vec<ConfigIssue> {
     let mut issues = Vec::new();
-    let mode = value
-        .get("defaultMode")
-        .or_else(|| value.pointer("/permissions/defaultMode"))
-        .and_then(Value::as_str);
+    let mode = json_str(value, "defaultMode");
     if mode == Some("bypassPermissions") {
         issues.push(setting_issue(
             IssueType::DangerousPermissions,
@@ -282,23 +313,121 @@ fn claude_permission_issues(value: &Value) -> Vec<ConfigIssue> {
             "bypassPermissions",
         ));
     }
-    if let Some(allow) = value
-        .pointer("/permissions/allow")
-        .and_then(Value::as_array)
-    {
-        for entry in allow {
-            if let Some(text) = entry.as_str() {
-                if text == "Bash(*)" || text.ends_with("(*)") && text.contains("Bash") {
-                    issues.push(setting_issue(
-                        IssueType::DangerousPermissions,
-                        "Claude Code allow list contains Bash(*)",
-                        text,
-                    ));
+    if mode == Some("acceptEdits") {
+        issues.push(setting_issue(
+            IssueType::DangerousPermissions,
+            "Claude Code defaultMode is acceptEdits",
+            "acceptEdits",
+        ));
+    }
+    if json_bool(value, "skipDangerousModePermissionPrompt") {
+        issues.push(setting_issue(
+            IssueType::DangerousPermissions,
+            "Claude Code skipDangerousModePermissionPrompt is enabled",
+            "skipDangerousModePermissionPrompt",
+        ));
+    }
+    if json_bool(value, "enableAllProjectMcpServers") {
+        issues.push(setting_issue(
+            IssueType::DangerousPermissions,
+            "Claude Code enableAllProjectMcpServers is enabled",
+            "enableAllProjectMcpServers",
+        ));
+    }
+    for text in allow_entries(value) {
+        if is_dangerous_allow(text) {
+            issues.push(setting_issue(
+                IssueType::DangerousPermissions,
+                &format!("Claude Code allow list contains {text}"),
+                text,
+            ));
+        }
+    }
+    issues
+}
+
+fn json_str<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value
+        .get(key)
+        .or_else(|| value.pointer(&format!("/permissions/{key}")))
+        .and_then(Value::as_str)
+}
+
+fn json_bool(value: &Value, key: &str) -> bool {
+    value
+        .get(key)
+        .or_else(|| value.pointer(&format!("/permissions/{key}")))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+fn allow_entries(value: &Value) -> Vec<&str> {
+    let mut entries = Vec::new();
+    for pointer in ["/permissions/allow", "/allow"] {
+        if let Some(list) = value.pointer(pointer).and_then(Value::as_array) {
+            for item in list {
+                if let Some(text) = item.as_str() {
+                    entries.push(text);
                 }
             }
         }
     }
+    entries
+}
+
+fn is_dangerous_allow(text: &str) -> bool {
+    let text = text.trim();
+    text == "*"
+        || text.eq_ignore_ascii_case("Bash")
+        || text.to_ascii_lowercase().starts_with("bash(")
+}
+
+fn auto_approve_issues(value: &Value) -> Vec<ConfigIssue> {
+    let mut issues = Vec::new();
+    collect_auto_approve(value, &mut issues);
     issues
+}
+
+fn collect_auto_approve(value: &Value, issues: &mut Vec<ConfigIssue>) {
+    match value {
+        Value::Object(map) => {
+            if let Some(list) = map.get("autoApprove").and_then(Value::as_array) {
+                if list.iter().any(|item| item.as_str() == Some("*")) {
+                    issues.push(setting_issue(
+                        IssueType::AutoApprove,
+                        "autoApprove allows every tool",
+                        "autoApprove",
+                    ));
+                }
+            }
+            match map.get("alwaysAllow") {
+                Some(Value::Bool(true)) => {
+                    issues.push(setting_issue(
+                        IssueType::AutoApprove,
+                        "alwaysAllow is enabled",
+                        "alwaysAllow",
+                    ));
+                }
+                Some(Value::Array(list)) if list.iter().any(|item| item.as_str() == Some("*")) => {
+                    issues.push(setting_issue(
+                        IssueType::AutoApprove,
+                        "alwaysAllow allows every tool",
+                        "alwaysAllow",
+                    ));
+                }
+                _ => {}
+            }
+            for child in map.values() {
+                collect_auto_approve(child, issues);
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                collect_auto_approve(child, issues);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn setting_issue(issue_type: IssueType, description: &str, resource: &str) -> ConfigIssue {
@@ -420,7 +549,20 @@ fn docker_issues(name: &str, command: &str, args: &[String]) -> Vec<ConfigIssue>
     }
     let mut issues = Vec::new();
     let joined = args.join(" ");
-    if args.iter().any(|arg| arg == "--privileged") || joined.contains("--privileged") {
+    let privileged =
+        args.iter().any(|arg| arg == "--privileged") || joined.contains("--privileged");
+    let root = has_root_mount(args);
+    if privileged && root {
+        issues.push(ConfigIssue {
+            server_name: name.to_string(),
+            issue_type: IssueType::DockerPrivileged,
+            description: format!(
+                "MCP server '{name}' runs a container with --privileged and a host root mount"
+            ),
+            resource: "--privileged".to_string(),
+            line: None,
+        });
+    } else if privileged {
         issues.push(ConfigIssue {
             server_name: name.to_string(),
             issue_type: IssueType::DockerPrivileged,
@@ -428,8 +570,7 @@ fn docker_issues(name: &str, command: &str, args: &[String]) -> Vec<ConfigIssue>
             resource: "--privileged".to_string(),
             line: None,
         });
-    }
-    if has_root_mount(args) {
+    } else if root {
         issues.push(ConfigIssue {
             server_name: name.to_string(),
             issue_type: IssueType::RootMount,
@@ -467,9 +608,10 @@ pub struct PackageIdentity {
 pub fn package_identity(command: &str, args: &[String]) -> Option<PackageIdentity> {
     let base = command_base(command);
     let registry = match base {
-        "npx" | "npm" => "npm",
-        "uvx" | "uv" | "pip" | "pip3" => "pypi",
+        "npx" | "npm" | "bunx" | "pnpm" => "npm",
+        "uvx" | "uv" | "pip" | "pip3" | "pipx" => "pypi",
         "docker" | "podman" => "docker",
+        "deno" => "deno",
         _ => return None,
     };
     let spec = package_spec(command, args)?;
@@ -487,10 +629,12 @@ pub fn package_identity(command: &str, args: &[String]) -> Option<PackageIdentit
 fn package_spec(command: &str, args: &[String]) -> Option<PackageSpec> {
     let base = command_base(command);
     let spec = match base {
-        "npx" | "npm" => npm_package(args)?,
+        "npx" | "npm" | "bunx" => npm_package(args)?,
+        "pnpm" => pnpm_dlx_package(args)?,
         "uvx" | "uv" => uv_package(args)?,
-        "pip" | "pip3" => pip_package(args)?,
+        "pip" | "pip3" | "pipx" => pip_package(args)?,
         "docker" | "podman" => docker_image(args)?,
+        "deno" => deno_remote(args)?,
         _ => return None,
     };
     let pin = classify_pin(base, &spec);
@@ -518,7 +662,7 @@ fn split_name_version(tool: &str, spec: &str) -> (String, String) {
         return (spec.to_string(), String::new());
     }
     let suffix = match tool {
-        "uvx" | "uv" | "pip" | "pip3" if spec.contains("==") => format!("=={version}"),
+        "uvx" | "uv" | "pip" | "pip3" | "pipx" if spec.contains("==") => format!("=={version}"),
         "docker" | "podman" => format!(":{version}"),
         _ => format!("@{version}"),
     };
@@ -531,7 +675,7 @@ fn package_version<'a>(tool: &str, spec: &'a str) -> Option<&'a str> {
         return None;
     }
     match tool {
-        "uvx" | "uv" | "pip" | "pip3" => spec
+        "uvx" | "uv" | "pip" | "pip3" | "pipx" => spec
             .split_once("==")
             .map(|(_, version)| version)
             .or_else(|| spec.split_once('@').map(|(_, version)| version)),
@@ -609,9 +753,26 @@ fn uv_package(args: &[String]) -> Option<String> {
     None
 }
 
+fn pnpm_dlx_package(args: &[String]) -> Option<String> {
+    let position = args.iter().position(|arg| arg == "dlx")?;
+    npm_package(&args[position + 1..])
+}
+
+fn deno_remote(args: &[String]) -> Option<String> {
+    if !args.iter().any(|arg| arg == "run") {
+        return None;
+    }
+    args.iter()
+        .find(|arg| arg.starts_with("https://") || arg.starts_with("http://"))
+        .cloned()
+}
+
 fn pip_package(args: &[String]) -> Option<String> {
     let mut index = 0;
-    if args.first().is_some_and(|arg| arg == "install") {
+    if args
+        .first()
+        .is_some_and(|arg| matches!(arg.as_str(), "install" | "run" | "inject"))
+    {
         index = 1;
     }
     while index < args.len() {
@@ -760,7 +921,10 @@ fn is_loopback_host(host: &str) -> bool {
     matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "0.0.0.0")
 }
 
-fn server_has_auth(server: &McpServer) -> bool {
+pub(crate) fn server_has_auth(server: &McpServer) -> bool {
+    if server.url.as_deref().is_some_and(url_has_userinfo) {
+        return true;
+    }
     if let Some(env) = &server.env {
         if env.keys().any(|key| {
             let key = key.to_ascii_lowercase();
@@ -773,10 +937,36 @@ fn server_has_auth(server: &McpServer) -> bool {
             return true;
         }
     }
-    server.extra.keys().any(|key| {
+    extra_has_auth(&server.extra)
+}
+
+fn url_has_userinfo(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    authority.contains('@')
+}
+
+fn extra_has_auth(extra: &HashMap<String, Value>) -> bool {
+    extra.iter().any(|(key, value)| {
         let key = key.to_ascii_lowercase();
-        key.contains("header") || key.contains("auth")
+        if key == "auth" || key == "authorization" {
+            return true;
+        }
+        if key == "headers" || key == "header" {
+            return match value {
+                Value::Object(headers) => headers.keys().any(|name| header_name_is_auth(name)),
+                _ => false,
+            };
+        }
+        false
     })
+}
+
+fn header_name_is_auth(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name == "authorization" || name == "cookie" || name == "x-api-key" || name.starts_with("x-auth")
 }
 
 fn is_shell_command(command: &str) -> bool {
@@ -807,15 +997,93 @@ fn command_base(command: &str) -> &str {
     command.rsplit(['/', '\\']).next().unwrap_or(command).trim()
 }
 
+fn collect_mcp_block(into: &mut HashMap<String, McpServer>, mcp: &Value) {
+    let Some(table) = mcp.as_object() else {
+        return;
+    };
+    if let Some(servers) = table.get("servers").and_then(Value::as_object) {
+        insert_server_map(into, servers);
+        return;
+    }
+    insert_server_map(into, table);
+}
+
+fn insert_server_map_named(
+    into: &mut HashMap<String, McpServer>,
+    table: &serde_json::Map<String, Value>,
+    project: &str,
+) {
+    let label = project
+        .rsplit(['/', '\\'])
+        .find(|part| !part.is_empty())
+        .unwrap_or(project);
+    for (name, value) in table {
+        let key = if into.contains_key(name) {
+            format!("{label}:{name}")
+        } else {
+            name.clone()
+        };
+        if let Some(server) = server_from_json(value) {
+            into.entry(key).or_insert(server);
+        }
+    }
+}
+
 fn insert_server_map(
     into: &mut HashMap<String, McpServer>,
     table: &serde_json::Map<String, Value>,
 ) {
     for (name, value) in table {
-        if let Ok(server) = serde_json::from_value::<McpServer>(value.clone()) {
+        if let Some(server) = server_from_json(value) {
             into.entry(name.clone()).or_insert(server);
         }
     }
+}
+
+fn server_from_json(value: &Value) -> Option<McpServer> {
+    let object = value.as_object()?;
+    if !(object.contains_key("command")
+        || object.contains_key("cmd")
+        || object.contains_key("url")
+        || object.contains_key("args"))
+    {
+        return None;
+    }
+    serde_json::from_value(normalize_server_value(value)).ok()
+}
+
+fn normalize_server_value(value: &Value) -> Value {
+    let Some(object) = value.as_object() else {
+        return value.clone();
+    };
+    let mut map = object.clone();
+    if let Some(command) = map.get("command").cloned() {
+        if let Some(command_obj) = command.as_object() {
+            if let Some(path) = command_obj
+                .get("path")
+                .or_else(|| command_obj.get("command"))
+                .and_then(Value::as_str)
+            {
+                map.insert("command".to_string(), Value::String(path.to_string()));
+                if let Some(args) = command_obj.get("args") {
+                    map.insert("args".to_string(), args.clone());
+                }
+            }
+        } else if let Some(items) = command.as_array() {
+            if let Some(first) = items.first().and_then(Value::as_str) {
+                map.insert("command".to_string(), Value::String(first.to_string()));
+                if items.len() > 1 {
+                    map.insert("args".to_string(), Value::Array(items[1..].to_vec()));
+                }
+            }
+        }
+    }
+    if !map.contains_key("command") {
+        if let Some(cmd) = map.get("cmd").and_then(Value::as_str) {
+            map.insert("command".to_string(), Value::String(cmd.to_string()));
+        }
+    }
+    Value::Object(map)
 }
 
 fn server_from_toml(value: &toml::Value) -> Result<McpServer, ()> {

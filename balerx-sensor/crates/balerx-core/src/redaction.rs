@@ -1,8 +1,8 @@
-use once_cell::sync::Lazy;
 use regex::Regex;
 use std::collections::HashSet;
+use std::sync::LazyLock;
 
-static SECRET_QUERY_PARAMS: Lazy<HashSet<&'static str>> = Lazy::new(|| {
+static SECRET_QUERY_PARAMS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     [
         "token",
         "key",
@@ -32,14 +32,14 @@ static SECRET_QUERY_PARAMS: Lazy<HashSet<&'static str>> = Lazy::new(|| {
     .collect()
 });
 
-static BENIGN_EXACT_PARAMS: Lazy<HashSet<&'static str>> = Lazy::new(|| {
+static BENIGN_EXACT_PARAMS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     ["authSource", "authsource", "sslmode", "mode"]
         .iter()
         .copied()
         .collect()
 });
 
-static URL_REGEX: Lazy<Regex> = Lazy::new(|| {
+static URL_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(r"(?i)", r"([a-z][a-z0-9+.-]*://)", r"([^\s]*)")).expect("url regex")
 });
 
@@ -286,13 +286,13 @@ pub fn redact_evidence_value(value: &serde_json::Value) -> serde_json::Value {
     }
 }
 
-static SENSITIVE_HEADER_RE: Lazy<Regex> = Lazy::new(|| {
+static SENSITIVE_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)\b(Authorization\s*:\s*Bearer\s+[^\s'"]+|Authorization\s*:\s*[^\s'"]+|Cookie\s*:\s*[^\s'"]+|X-Api-Key\s*:\s*[^\s'"]+|X-Auth[A-Za-z0-9-]*\s*:\s*[^\s'"]+)"#)
         .expect("header regex")
 });
 
-static BEARER_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r#"(?i)\bBearer\s+[^\s'"]+"#).expect("bearer regex"));
+static BEARER_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)\bBearer\s+[^\s'"]+"#).expect("bearer regex"));
 
 const SECRET_FLAG_WORDS: &[&str] = &[
     "token",

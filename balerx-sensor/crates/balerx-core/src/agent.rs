@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentDefinition {
@@ -124,6 +124,10 @@ impl AgentDefinition {
             Self::continue_dev(),
             Self::zed(),
             Self::goose(),
+            Self::opencode(),
+            Self::copilot_cli(),
+            Self::kiro(),
+            Self::amazon_q(),
         ]
     }
 
@@ -293,8 +297,8 @@ impl AgentDefinition {
     fn cline() -> Self {
         Self {
             id: "cline".to_string(),
-            name: "Cline (Roo Code)".to_string(),
-            vendor: "Cline / Roo Code".to_string(),
+            name: "Cline".to_string(),
+            vendor: "Cline".to_string(),
             description: "VS Code extension for AI coding".to_string(),
             config_paths: vec![
                 ConfigPath {
@@ -370,11 +374,23 @@ impl AgentDefinition {
             name: "Zed".to_string(),
             vendor: "Zed Industries".to_string(),
             description: "Collaborative code editor with AI".to_string(),
-            config_paths: vec![ConfigPath {
-                path: "~/.config/zed/settings.json".to_string(),
-                platforms: vec![Platform::Macos, Platform::Linux],
-                required: false,
-            }],
+            config_paths: vec![
+                ConfigPath {
+                    path: "~/.config/zed/settings.json".to_string(),
+                    platforms: vec![Platform::Macos, Platform::Linux],
+                    required: false,
+                },
+                ConfigPath {
+                    path: "~/Library/Application Support/Zed/settings.json".to_string(),
+                    platforms: vec![Platform::Macos],
+                    required: false,
+                },
+                ConfigPath {
+                    path: "%APPDATA%/Zed/settings.json".to_string(),
+                    platforms: vec![Platform::Windows],
+                    required: false,
+                },
+            ],
             binary_patterns: vec![],
             process_names: vec!["zed".to_string(), "Zed".to_string()],
         }
@@ -386,13 +402,105 @@ impl AgentDefinition {
             name: "Goose".to_string(),
             vendor: "Block".to_string(),
             description: "AI coding agent".to_string(),
+            config_paths: vec![
+                ConfigPath {
+                    path: "~/.config/goose/config.yaml".to_string(),
+                    platforms: vec![Platform::Windows, Platform::Macos, Platform::Linux],
+                    required: false,
+                },
+                ConfigPath {
+                    path: "~/Library/Application Support/Goose/config.yaml".to_string(),
+                    platforms: vec![Platform::Macos],
+                    required: false,
+                },
+            ],
+            binary_patterns: vec![],
+            process_names: vec!["goose".to_string()],
+        }
+    }
+
+    fn opencode() -> Self {
+        Self {
+            id: "opencode".to_string(),
+            name: "OpenCode".to_string(),
+            vendor: "OpenCode".to_string(),
+            description: "Open-source coding agent".to_string(),
+            config_paths: vec![
+                ConfigPath {
+                    path: "~/.config/opencode/opencode.json".to_string(),
+                    platforms: vec![Platform::Windows, Platform::Macos, Platform::Linux],
+                    required: false,
+                },
+                ConfigPath {
+                    path: "opencode.json".to_string(),
+                    platforms: vec![Platform::Windows, Platform::Macos, Platform::Linux],
+                    required: false,
+                },
+            ],
+            binary_patterns: vec![],
+            process_names: vec!["opencode".to_string()],
+        }
+    }
+
+    fn copilot_cli() -> Self {
+        Self {
+            id: "copilot-cli".to_string(),
+            name: "GitHub Copilot CLI".to_string(),
+            vendor: "GitHub".to_string(),
+            description: "GitHub Copilot command-line agent".to_string(),
+            config_paths: vec![
+                ConfigPath {
+                    path: "~/.copilot/mcp-config.json".to_string(),
+                    platforms: vec![Platform::Windows, Platform::Macos, Platform::Linux],
+                    required: false,
+                },
+                ConfigPath {
+                    path: "~/.config/copilot/mcp-config.json".to_string(),
+                    platforms: vec![Platform::Linux],
+                    required: false,
+                },
+            ],
+            binary_patterns: vec![],
+            process_names: vec!["copilot".to_string()],
+        }
+    }
+
+    fn kiro() -> Self {
+        Self {
+            id: "kiro".to_string(),
+            name: "Kiro".to_string(),
+            vendor: "Amazon".to_string(),
+            description: "Amazon Kiro coding agent".to_string(),
+            config_paths: vec![
+                ConfigPath {
+                    path: "~/.kiro/settings/mcp.json".to_string(),
+                    platforms: vec![Platform::Windows, Platform::Macos, Platform::Linux],
+                    required: false,
+                },
+                ConfigPath {
+                    path: ".kiro/settings/mcp.json".to_string(),
+                    platforms: vec![Platform::Windows, Platform::Macos, Platform::Linux],
+                    required: false,
+                },
+            ],
+            binary_patterns: vec![],
+            process_names: vec!["kiro".to_string()],
+        }
+    }
+
+    fn amazon_q() -> Self {
+        Self {
+            id: "amazon-q".to_string(),
+            name: "Amazon Q".to_string(),
+            vendor: "Amazon".to_string(),
+            description: "Amazon Q Developer agent".to_string(),
             config_paths: vec![ConfigPath {
-                path: "~/.config/goose/config.yaml".to_string(),
+                path: "~/.aws/amazonq/mcp.json".to_string(),
                 platforms: vec![Platform::Windows, Platform::Macos, Platform::Linux],
                 required: false,
             }],
             binary_patterns: vec![],
-            process_names: vec!["goose".to_string()],
+            process_names: vec!["q".to_string(), "amazon-q".to_string()],
         }
     }
 
@@ -502,8 +610,19 @@ impl AgentDefinition {
 
     #[must_use]
     pub fn expand_config_paths(&self, path_str: &str) -> Vec<PathBuf> {
+        self.expand_config_paths_in(path_str, None)
+    }
+
+    /// Same as [`Self::expand_config_paths`], with project-relative names
+    /// resolved against `project` instead of the process working directory.
+    #[must_use]
+    pub fn expand_config_paths_in(&self, path_str: &str, project: Option<&Path>) -> Vec<PathBuf> {
         let Some(expanded) = self.expand_path(path_str) else {
             return Vec::new();
+        };
+        let expanded = match project {
+            Some(root) if expanded.is_relative() => root.join(expanded),
+            _ => expanded,
         };
         let text = expanded.to_string_lossy();
         if text.contains('*') {
@@ -549,5 +668,29 @@ mod home_tests {
             Some(PathBuf::from("relative"))
         );
         assert!(home_dir_from(None, None, None).is_none());
+    }
+
+    #[test]
+    fn project_relative_config_paths_join_the_scan_directory() {
+        let def = AgentDefinition::builtin_definitions()
+            .into_iter()
+            .find(|definition| definition.id == "cursor")
+            .expect("cursor");
+        let project = std::env::temp_dir().join(format!(
+            "balerx-scan-project-root-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let relative = def.expand_config_paths_in(".cursor/mcp.json", Some(&project));
+        assert_eq!(relative, vec![project.join(".cursor/mcp.json")]);
+        let home = def.expand_config_paths_in("~/.cursor/mcp.json", Some(&project));
+        assert!(
+            home.iter()
+                .all(|path| path.is_absolute() && !path.starts_with(&project)),
+            "home configs stay under HOME, not the scan directory: {home:?}"
+        );
     }
 }

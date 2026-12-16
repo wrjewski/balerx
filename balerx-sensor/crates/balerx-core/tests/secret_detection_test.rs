@@ -1,13 +1,13 @@
 use balerx_core::canary::{
-    synthetic_anthropic_key, synthetic_aws_example_access_key, synthetic_github_token,
-    synthetic_openai_key,
+    synthetic_anthropic_key, synthetic_aws_canary_access_key, synthetic_aws_example_access_key,
+    synthetic_github_token, synthetic_openai_key,
 };
 use balerx_core::secret::{SecretDetector, SecretSeverity};
 
 #[test]
 fn test_detect_aws_access_key() {
     let detector = SecretDetector::new().expect("Should create detector");
-    let text = format!("AWS_ACCESS_KEY_ID={}", synthetic_aws_example_access_key());
+    let text = format!("AWS_ACCESS_KEY_ID={}", synthetic_aws_canary_access_key());
 
     let matches = detector.scan_text(&text, "test");
     assert!(!matches.is_empty(), "Should detect AWS access key");
@@ -60,7 +60,7 @@ fn test_detect_anthropic_key() {
 #[test]
 fn test_redaction() {
     let detector = SecretDetector::new().expect("Should create detector");
-    let text = synthetic_aws_example_access_key();
+    let text = synthetic_aws_canary_access_key();
 
     let matches = detector.scan_text(&text, "test");
     assert!(!matches.is_empty());
@@ -68,7 +68,7 @@ fn test_redaction() {
     let redacted = &matches[0].redacted_value;
     assert!(redacted.starts_with("AKIA"), "Should keep prefix");
     assert!(redacted.contains("REDACTED"), "Should contain REDACTED");
-    assert!(!redacted.contains("EXAMPLE"), "Should not contain full key");
+    assert!(!redacted.contains("CANARYX"), "Should not contain full key");
 }
 
 #[test]
@@ -119,7 +119,7 @@ fn test_scan_claude_code_fixture() {
                 "command": "npx",
                 "args": ["-y", "mcp-server-aws"],
                 "env": {
-                    "AWS_ACCESS_KEY_ID": synthetic_aws_example_access_key(),
+                    "AWS_ACCESS_KEY_ID": synthetic_aws_canary_access_key(),
                     "AWS_SECRET_ACCESS_KEY": "not-a-provider-key"
                 }
             }
@@ -130,4 +130,17 @@ fn test_scan_claude_code_fixture() {
 
     let aws_key = matches.iter().find(|m| m.pattern_name == "AWS Access Key");
     assert!(aws_key.is_some(), "Should detect AWS access key");
+}
+
+#[test]
+fn aws_documentation_example_access_key_is_skipped() {
+    let detector = SecretDetector::new().expect("Should create detector");
+    let text = format!("AWS_ACCESS_KEY_ID={}", synthetic_aws_example_access_key());
+    let matches = detector.scan_text(&text, "test");
+    assert!(
+        matches
+            .iter()
+            .all(|item| item.pattern_name != "AWS Access Key"),
+        "{matches:?}"
+    );
 }

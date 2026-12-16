@@ -1,7 +1,7 @@
 use fancy_regex::Regex;
-use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::sync::LazyLock;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PoisonPattern {
@@ -47,7 +47,7 @@ pub fn agent_for_path(path: &str) -> Option<&'static str> {
     }
 }
 
-static POISON_PATTERNS: Lazy<Vec<PoisonPattern>> = Lazy::new(|| {
+static POISON_PATTERNS: LazyLock<Vec<PoisonPattern>> = LazyLock::new(|| {
     vec![
         PoisonPattern {
             name: "Hidden Tool Call".to_string(),

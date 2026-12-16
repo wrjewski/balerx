@@ -1,7 +1,7 @@
-use serde::{Deserialize, Serialize};
+use serde::{de::Error as DeError, Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RuleId {
     McpSupplyUnpinned,
     McpSupplyLatest,
@@ -23,6 +23,7 @@ pub enum RuleId {
     HookGapNoGuard,
     HookGapNoTelemetry,
     ConfigInvalid,
+    ConfigUnreadable,
 }
 
 impl RuleId {
@@ -44,7 +45,68 @@ impl RuleId {
             }
             Self::ToolPoisonHiddenInstructions | Self::ToolPoisonExfiltration => "tool_poisoning",
             Self::HookGapNoGuard | Self::HookGapNoTelemetry => "hook_gap",
-            Self::ConfigInvalid => "configuration",
+            Self::ConfigInvalid | Self::ConfigUnreadable => "configuration",
+        }
+    }
+
+    const ALL: &[Self] = &[
+        Self::McpSupplyUnpinned,
+        Self::McpSupplyLatest,
+        Self::McpSupplyGitNoCommit,
+        Self::McpSupplyLocalScript,
+        Self::McpPermBroadFilesystem,
+        Self::McpPermShellExec,
+        Self::McpPermDocker,
+        Self::McpPermDatabase,
+        Self::McpRemotePlainHttp,
+        Self::McpRemoteNoAuth,
+        Self::SecretInConfig,
+        Self::SecretInEnv,
+        Self::SecretInArgs,
+        Self::AgentAutonomyAutoApprove,
+        Self::AgentAutonomyDangerousPermissions,
+        Self::ToolPoisonHiddenInstructions,
+        Self::ToolPoisonExfiltration,
+        Self::HookGapNoGuard,
+        Self::HookGapNoTelemetry,
+        Self::ConfigInvalid,
+        Self::ConfigUnreadable,
+    ];
+
+    /// Parse a SARIF/JSON rule code (`MCP-REMOTE-001`) or the legacy Rust name.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        let value = value.trim();
+        Self::ALL.iter().copied().find(|candidate| {
+            value.eq_ignore_ascii_case(candidate.code())
+                || value.eq_ignore_ascii_case(candidate.name())
+        })
+    }
+
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::McpSupplyUnpinned => "McpSupplyUnpinned",
+            Self::McpSupplyLatest => "McpSupplyLatest",
+            Self::McpSupplyGitNoCommit => "McpSupplyGitNoCommit",
+            Self::McpSupplyLocalScript => "McpSupplyLocalScript",
+            Self::McpPermBroadFilesystem => "McpPermBroadFilesystem",
+            Self::McpPermShellExec => "McpPermShellExec",
+            Self::McpPermDocker => "McpPermDocker",
+            Self::McpPermDatabase => "McpPermDatabase",
+            Self::McpRemotePlainHttp => "McpRemotePlainHttp",
+            Self::McpRemoteNoAuth => "McpRemoteNoAuth",
+            Self::SecretInConfig => "SecretInConfig",
+            Self::SecretInEnv => "SecretInEnv",
+            Self::SecretInArgs => "SecretInArgs",
+            Self::AgentAutonomyAutoApprove => "AgentAutonomyAutoApprove",
+            Self::AgentAutonomyDangerousPermissions => "AgentAutonomyDangerousPermissions",
+            Self::ToolPoisonHiddenInstructions => "ToolPoisonHiddenInstructions",
+            Self::ToolPoisonExfiltration => "ToolPoisonExfiltration",
+            Self::HookGapNoGuard => "HookGapNoGuard",
+            Self::HookGapNoTelemetry => "HookGapNoTelemetry",
+            Self::ConfigInvalid => "ConfigInvalid",
+            Self::ConfigUnreadable => "ConfigUnreadable",
         }
     }
 
@@ -71,6 +133,7 @@ impl RuleId {
             Self::HookGapNoGuard => "HOOK-GAP-001",
             Self::HookGapNoTelemetry => "HOOK-GAP-002",
             Self::ConfigInvalid => "CONFIG-001",
+            Self::ConfigUnreadable => "CONFIG-002",
         }
     }
 
@@ -99,6 +162,7 @@ impl RuleId {
             Self::HookGapNoGuard => "Agent is configured and Guard hooks are not installed.",
             Self::HookGapNoTelemetry => "Agent has no telemetry upload configured.",
             Self::ConfigInvalid => "Agent config file is empty or is not valid JSON or TOML.",
+            Self::ConfigUnreadable => "Agent config file could not be read, so it was not checked.",
         }
     }
 }
@@ -128,6 +192,19 @@ pub fn guard_coverage_note(definition_id: &str, name: &str) -> Option<String> {
 impl fmt::Display for RuleId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.code())
+    }
+}
+
+impl Serialize for RuleId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.code())
+    }
+}
+
+impl<'de> Deserialize<'de> for RuleId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).ok_or_else(|| DeError::custom(format!("unknown rule id {raw}")))
     }
 }
 
@@ -165,7 +242,7 @@ impl Default for RuleEngine {
 
 #[cfg(test)]
 mod tests {
-    use super::guard_coverage_note;
+    use super::{guard_coverage_note, RuleId};
 
     #[test]
     fn coverage_note_is_only_for_agents_without_guard() {
@@ -184,5 +261,20 @@ mod tests {
         );
         assert!(!vscode.contains("HOOK-GAP"));
         assert!(!codex.contains("HOOK-GAP"));
+    }
+
+    #[test]
+    fn json_and_sarif_use_the_same_rule_code() {
+        let id = RuleId::McpRemotePlainHttp;
+        assert_eq!(id.to_string(), "MCP-REMOTE-001");
+        let json = serde_json::to_string(&id).expect("serialize");
+        assert_eq!(json, "\"MCP-REMOTE-001\"");
+        let from_code: RuleId = serde_json::from_str(&json).expect("code");
+        let from_name: RuleId = serde_json::from_str("\"McpRemotePlainHttp\"").expect("name");
+        assert_eq!(from_code, id);
+        assert_eq!(from_name, id);
+        assert_eq!(RuleId::parse("mcp-remote-001"), Some(id));
+        assert_eq!(RuleId::parse("SecretInEnv"), Some(RuleId::SecretInEnv));
+        assert!(RuleId::parse("not-a-rule").is_none());
     }
 }

@@ -9,17 +9,20 @@ balerx scan ./mcp.json
 balerx scan --format json
 balerx scan --format sarif
 balerx scan --fail-on high
+balerx scan --fail-on-unreadable
 balerx scan --json scan.json --sarif scan.sarif --html report.html
 balerx scan --json results.json --quiet
+balerx scan --write-baseline baseline.json
+balerx scan --exclude '**/.cursor/**'
 ```
 
-`scan` accepts an optional path. A directory is the poison-scan root. A file is scanned as one config. Logs and tracing go to stderr. `--quiet` (`-q`) turns tracing off and skips the terminal report. Color is off when `NO_COLOR` or `--no-color` is set, or stdout is not a terminal. The timestamp is the local clock.
+`scan` accepts an optional path. A directory is the poison-scan root and the folder where the scanner looks for known project config names (`.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`, `.claude/settings.json`, `.claude.json`, `.kiro/settings/mcp.json`, `opencode.json`). Nested copies of those files are not walked. Instruction-file checks still recurse in that directory. A file is scanned as one config. Logs and tracing go to stderr. `--quiet` (`-q`) turns tracing off and skips the terminal report. Color is off when `NO_COLOR` or `--no-color` is set, or stdout is not a terminal. The timestamp is the local clock.
 
-When `~/.balerx/policy.yaml` is missing, stderr includes `No policy set yet. Run: balerx setup`. `--quiet` hides that line. The scan does not open the checklist.
+When `~/.balerx/policy.yaml` is missing, stderr includes `No policy set yet. Run: balerx setup`. `--quiet` hides that line. The GitHub Action passes `--quiet`. The scan does not open the checklist.
 
 HOOK-GAP-001's suggested fix is `Run: balerx guard install claude-code` or `Run: balerx guard install cursor`, plus `More: https://balerxgate.com/docs/guard`. An empty, whitespace-only, or BOM-only JSON, TOML, or YAML config is info and the message is `Configuration file is empty`. The suggested fix matches the file: `{ "servers": {} }` for a VS Code `mcp.json`, `{ "mcpServers": {} }` for Cursor, Claude, Windsurf, Cline, Roo, and Gemini JSON, and `[mcp_servers]` or `[mcp_servers.<name>]` for Codex TOML. Claude Code `settings.json` and VS Code `settings.json` suggest `{}`. Aider, Continue, and Goose suggest YAML. Malformed JSON or TOML stays high and includes the parser line and column.
 
-`--exclude PATH` drops findings under that path. Repeat it to skip more than one. `--baseline FILE` reads a JSON file shaped as `{"ignore":[{"rule_id":"MCP-REMOTE-001","resource":".cursor/mcp.json"}]}` and hides those findings. `rule_id` is the rule code.
+`--exclude PATH` drops findings under that path or glob (`**/.cursor/**`, `.cursor`). Repeat it to skip more than one. `--baseline FILE` reads a JSON file shaped as `{"ignore":[{"rule_id":"MCP-REMOTE-001","resource":".cursor/mcp.json"}]}` and hides those findings. JSON `rule_id` is the same code as SARIF. The old Rust name still matches. Unmatched entries warn on stderr. `--write-baseline FILE` writes that JSON from the current findings, after `--exclude` and before `--baseline` is applied. A missing `resource` field, a bad baseline file, and a usage error (unknown flag) exit 64.
 
 `--format json`, `--format sarif`, and `--format text` write that report to stdout. `--json`, `--sarif`, and `--html` still write files.
 
@@ -30,8 +33,9 @@ Exit codes without `--fail-on`:
 | 0 | No critical or high finding |
 | 1 | At least one high finding |
 | 2 | At least one critical finding |
+| 64 | Usage or operator error (unknown flag, missing or invalid `--baseline`) |
 
-`--fail-on critical|high|medium|low|info` exits 1 when any finding is at or above that severity, and 0 otherwise. It replaces the default 2/1/0 codes.
+`--fail-on critical|high|medium|low|info` exits 1 when any finding is at or above that severity, and 0 otherwise. It replaces the default 2/1/0 codes. `--fail-on-unreadable` exits 1 when a config file could not be read. Readable files keep the same default codes. The summary prints `1 file skipped` or `N files skipped`. JSON `summary.skipped` and SARIF `runs[].properties.skipped` carry that count. The same file reached as `.` and as a canonical or symlink path is counted once. A parent directory that cannot be listed is not walked, so a file under it is not discovered and is not reported as CONFIG-002.
 
 ## Lockfile
 
@@ -40,15 +44,16 @@ balerx lock
 balerx lock --output my-team.lock
 balerx diff
 balerx diff --lockfile my-team.lock
+balerx diff --fail-on high
 ```
 
-`balerx lock` writes `balerx.lock` in the current directory unless `--output` is set. The file records each MCP server and a SHA-256 of the raw config contents. Command, args, and package name and version are stored after URL redaction, so userinfo and sensitive query parameters do not remain when a git or tarball URL is the package spec. Command and args also redact credential-like long flags (`--` names containing token, secret, password, passwd, key, auth, credential, or cookie, with a following value or `=value`), `-H` / `--header` values that carry Authorization, Cookie, X-Api-Key, or X-Auth*, and inline shell `-c` strings when the shell is `command` or an arg. Benign query parameters such as `authSource`, `sslmode`, and `mode` stay. Paths are home-relative (`~/...`). The hostname field is left empty. `balerx diff` reports servers that were added, removed, or changed (command, arguments, or version), plus the other drift kinds in the hosted lockfile guide. Command-change and version-change messages run through the same redactor, including scheme-less fragments such as a host path with a query string, so an older lockfile does not print raw userinfo or query credentials. Userinfo is taken from the `@` in the authority only, so a path such as `/pkg@latest` stays. A `/` inside what looks like userinfo ends the authority, so that value is a path and is not redacted. Because the hash uses the raw config, upgrading the scanner does not report command, args, or version drift for the same machine. A lockfile written by this version shows spurious command/args drift when read by an older scanner (v0.1.5 and earlier). Run `balerx lock` with the same version everywhere.
+`balerx lock` writes `balerx.lock` in the current directory unless `--output` is set. The file records each MCP server and a SHA-256 of the raw config contents. Command, args, and package name and version are stored after URL redaction, so userinfo and sensitive query parameters do not remain when a git or tarball URL is the package spec. Command and args also redact credential-like long flags (`--` names containing token, secret, password, passwd, key, auth, credential, or cookie, including `--password` / `--user`, with a following value or `=value`), `-H` / `--header` values that carry Authorization, Cookie, X-Api-Key, or X-Auth*, and inline shell `-c` strings when the shell is `command` or an arg. Benign query parameters such as `authSource`, `sslmode`, and `mode` stay. Paths are home-relative (`~/...`). The hostname field is left empty. `balerx diff` reports servers that were added, removed, or changed (command, arguments, version, remote URL, or auth), plus the other drift kinds in the hosted lockfile guide. A remote URL swap is HIGH (`LOCK-URL-001`). Auth presence drift is HIGH (`LOCK-AUTH-001`). Auto-approve drift is HIGH. An args-only unpin is args drift, not a blank version line. The summary says `1 change` when there is one. `balerx diff --fail-on high` exits 1 when any HIGH drift is present. Command-change and version-change messages run through the same redactor, including scheme-less fragments such as a host path with a query string, so an older lockfile does not print raw userinfo or query credentials. Userinfo is taken from the `@` in the authority only, so a path such as `/pkg@latest` stays. A `/` inside what looks like userinfo ends the authority, so that value is a path and is not redacted. The per-server hash is name, command, args, and URL only (no auth value). Auth presence is compared separately. Lockfiles from before this version omit `url`/`auth` and do not HIGH-drift for those missing fields. Re-run `balerx lock` to start tracking them. Because the hash uses the raw command and URL, upgrading the scanner does not report command, args, or version drift for the same machine. A lockfile written by this version shows spurious command/args drift when read by an older scanner (v0.1.5 and earlier). Run `balerx lock` with the same version everywhere.
 
 ## Output
 
 - Terminal: summary, findings, and suggested fixes.
-- JSON: device, agents, and findings. Secret values are redacted.
-- SARIF 2.1.0: for code scanning. The report's `informationUri` is `https://github.com/wrjewski/balerx`. `driver.rules` lists each rule that fired, with that rule's summary. Result locations use a path relative to the working directory when the file is under it. A file under the home directory and outside the working directory is `~/...` rather than an absolute path. `region.startLine` is set when the finding has a line.
+- JSON: device, agents, and findings. `rule_id` is the rule code (the same value as SARIF `ruleId`). Secret values are redacted.
+- SARIF 2.1.0: for code scanning. The report's `informationUri` is `https://github.com/wrjewski/balerx`. `driver.rules` lists each rule that fired, with that rule's summary, `name`, `helpUri`, and `security-severity` (the highest finding for that rule). Result locations use a path relative to the working directory when the file is under it. A file under the home directory and outside the working directory is `~/...` rather than an absolute path. `region.startLine` is set when the finding has a line. Each result includes `partialFingerprints.balerx/v1` (rule, path, line, title, and JSON key or server name). Path aliases of the same finding share that identity; two secrets in one file do not. Fingerprints never include a secret value.
 - HTML: a single-file report.
 
 Credentials in MCP server URLs, meaning userinfo and sensitive query parameters, are redacted in terminal, JSON, SARIF, HTML (including unpinned and latest-tag finding titles and evidence), the lockfile (command, args, and package name/version), and upload. Credential-like flags, Authorization / Cookie / X-Api-Key / X-Auth* headers, and inline shell `-c` strings are redacted in lockfile command and args. Benign query parameters stay. Userinfo is taken from the `@` in the authority only, so a path such as `/pkg@latest` stays. A `/` inside what looks like userinfo ends the authority, so that value is a path and is not redacted. Values that appear only in a URL path are not redacted. Upload runs the same redactor over the whole scan JSON and lockfile drift payload, so an older report file is scrubbed before it is posted.
@@ -58,7 +63,7 @@ Credentials in MCP server URLs, meaning userinfo and sensitive query parameters,
 Upload is opt-in. There is no default API URL.
 
 ```bash
-export BALERX_API_KEY
+export BALERX_API_KEY="<key>"
 balerx upload \
   --api-url "$BALERX_API_URL" \
   --scan scan.json
@@ -87,7 +92,7 @@ PowerShell stdin:
 
 The command stays offline until both a URL and a key are set. Sign up at https://balerxgate.com, then copy the ingest URL from Settings or Onboarding. This repository does not publish the API hostname.
 
-A rejected key prints `Upload failed: the server rejected the API key (HTTP 401). Check BALERX_API_KEY.` A missing upload file prints `Could not read file:` and the path.
+`--scan` needs the `scan:upload` scope. `--activity-log` needs `activity:write`. A rejected key prints `Upload failed: the server rejected the API key (HTTP 401). Check BALERX_API_KEY.` A missing scope prints `This key is missing the scan:upload permission. Create a key with it in Settings.` (or `activity:write` for an activity-log upload). A missing upload file prints `Could not read file:` and the path.
 
 `--activity-log` uploads Guard metadata. Tool arguments are removed before the request. `--lockfile` attaches drift to a scan upload.
 
@@ -97,11 +102,11 @@ Rules are compiled into `balerx-core` (`RuleId` in `crates/balerx-core/src/rules
 
 | Family | Examples |
 | --- | --- |
-| `MCP-SUPPLY` | Unpinned packages, `@latest` or `:latest`. Git and tarball specs that contain `://` and an `@` raise MCP-SUPPLY-001 (v0.1.5 missed those). Specs that contain `://` and no `@` were already flagged. A dedicated git-commit rule (`MCP-SUPPLY-003`) and local scripts (`MCP-SUPPLY-004`) stay planned |
+| `MCP-SUPPLY` | Unpinned packages, `@latest` or `:latest`, plus `pipx`, `bunx`, `pnpm dlx`, and `deno run https`. Git and tarball specs that contain `://` and an `@` raise MCP-SUPPLY-001 (v0.1.5 missed those). Specs that contain `://` and no `@` were already flagged. A dedicated git-commit rule (`MCP-SUPPLY-003`) and local scripts (`MCP-SUPPLY-004`) stay planned |
 | `MCP-PERM` | Broad filesystem access, a shell command, privileged Docker, database clients |
 | `MCP-REMOTE` | Plain HTTP, missing auth |
 | `SECRET` | Keys and tokens in config, env, and args. Values are redacted in output. Credentials in MCP server URLs (userinfo and sensitive query parameters) are also redacted in terminal, JSON, SARIF, HTML (including unpinned and latest-tag finding titles), the lockfile (including package name/version), and upload. Credential-like flags and Authorization / Cookie / X-Api-Key / X-Auth* headers are redacted in lockfile command and args. Userinfo is taken from the `@` in the authority only, so a path such as `/pkg@latest` stays. A `/` inside what looks like userinfo ends the authority, so that value is a path and is not redacted. Values in a URL path are not |
-| `AGENT-AUTONOMY` | `approval_policy: never`, `bypassPermissions`, `Bash(*)`, `danger-full-access` |
+| `AGENT-AUTONOMY` | `approval_policy: never`, `autoApprove: ['*']`, `alwaysAllow`, `bypassPermissions`, `acceptEdits`, `Bash`, `Bash(rm:*)`, `Bash(curl:*)`, `Bash(sudo:*)`, `*`, `skipDangerousModePermissionPrompt`, `enableAllProjectMcpServers`, `danger-full-access` |
 | `TOOL-POISON` | Hidden instructions and exfiltration wording in the scan directory |
 | `HOOK-GAP` | Claude Code or Cursor configured without a Balerx hook. Missing telemetry (`HOOK-GAP-002`) is planned and current scans do not raise it. Other discovered agents get a Guard coverage line in the agents section. That line is separate from findings, leaves the risk score unchanged, and does not trip `--fail-on` |
-| `CONFIG` | An empty config file is info. A file that is not valid JSON or TOML is high (`CONFIG-001`) |
+| `CONFIG` | An empty config file is info. A file that is not valid JSON or TOML is high (`CONFIG-001`). A file that could not be read is info (`CONFIG-002`) |
