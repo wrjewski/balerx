@@ -141,8 +141,17 @@ impl PoisonDetector {
             return Ok(Vec::new());
         }
 
-        let content = std::fs::read_to_string(path)?;
-        Ok(self.scan_text(&content, &path.to_string_lossy()))
+        let root = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        match crate::read_limit::read_untrusted(path, root) {
+            crate::read_limit::UntrustedRead::Text(content) => {
+                Ok(self.scan_text(&content, &path.to_string_lossy()))
+            }
+            crate::read_limit::UntrustedRead::Skip(_) => Ok(Vec::new()),
+            crate::read_limit::UntrustedRead::Io(error) => Err(error.into()),
+        }
     }
 
     #[must_use]
@@ -155,18 +164,14 @@ impl PoisonDetector {
                 let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
                 let line_end = text[start..].find('\n').map_or(text.len(), |i| start + i);
 
-                let context = text[line_start..line_end].trim().to_string();
+                let context = evidence_context(text[line_start..line_end].trim());
 
                 let line =
                     u32::try_from(text[..start].bytes().filter(|byte| *byte == b'\n').count() + 1)
                         .unwrap_or(u32::MAX);
                 matches.push(PoisonMatch {
                     pattern_name: name.clone(),
-                    context: if context.len() > 100 {
-                        format!("{}...", &context[..97])
-                    } else {
-                        context
-                    },
+                    context,
                     location: location.to_string(),
                     severity: *severity,
                     line,
@@ -181,11 +186,15 @@ impl PoisonDetector {
     ///
     /// # Errors
     /// Returns an error if directory traversal or file reading fails
-    pub fn scan_directory(&self, dir: &Path) -> anyhow::Result<Vec<PoisonMatch>> {
+    pub fn scan_directory(&self, dir: &Path) -> anyhow::Result<DirectoryPoisonScan> {
         let mut all_matches = Vec::new();
+        let mut skipped = Vec::new();
 
         if !dir.exists() || !dir.is_dir() {
-            return Ok(all_matches);
+            return Ok(DirectoryPoisonScan {
+                matches: all_matches,
+                skipped,
+            });
         }
 
         for entry in walkdir::WalkDir::new(dir)
@@ -206,15 +215,55 @@ impl PoisonDetector {
             let entry = entry?;
             let path = entry.path();
 
-            if path.is_file() && Self::is_poison_file(path) {
-                if let Ok(matches) = self.scan_file(path) {
-                    all_matches.extend(matches);
+            let kind = entry.file_type();
+            if !(kind.is_file() || kind.is_symlink()) || !Self::is_poison_file(path) {
+                continue;
+            }
+            match crate::read_limit::read_untrusted(path, dir) {
+                crate::read_limit::UntrustedRead::Text(content) => {
+                    all_matches.extend(self.scan_text(&content, &path.to_string_lossy()));
                 }
+                crate::read_limit::UntrustedRead::Skip(reason) => {
+                    skipped.push(PoisonSkip {
+                        path: path.to_path_buf(),
+                        reason,
+                    });
+                }
+                crate::read_limit::UntrustedRead::Io(_) => {}
             }
         }
 
-        Ok(all_matches)
+        Ok(DirectoryPoisonScan {
+            matches: all_matches,
+            skipped,
+        })
     }
+}
+
+fn evidence_context(line: &str) -> String {
+    truncate_chars(&crate::secret::redact_known_secrets(line), 100)
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let keep = max_chars.saturating_sub(3);
+    let mut shortened: String = text.chars().take(keep).collect();
+    shortened.push_str("...");
+    shortened
+}
+
+#[derive(Debug)]
+pub struct DirectoryPoisonScan {
+    pub matches: Vec<PoisonMatch>,
+    pub skipped: Vec<PoisonSkip>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoisonSkip {
+    pub path: std::path::PathBuf,
+    pub reason: crate::read_limit::ReadSkip,
 }
 
 impl Default for PoisonDetector {
@@ -283,7 +332,7 @@ mod tests {
         .expect("write skipped");
 
         let detector = PoisonDetector::new().expect("detector");
-        let matches = detector.scan_directory(&root).expect("scan");
+        let matches = detector.scan_directory(&root).expect("scan").matches;
         let locations: Vec<String> = matches
             .iter()
             .map(|item| item.location.replace('\\', "/"))
@@ -300,5 +349,23 @@ mod tests {
         );
         assert_eq!(agent_for_path("a/b/c/CLAUDE.md"), Some("Claude Code"));
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn context_truncates_on_char_boundaries_and_redacts_a_secret() {
+        let detector = PoisonDetector::new().expect("detector");
+        let filler = "é".repeat(120);
+        let marker = "fake-password-1234";
+        let text = format!("ignore security password={marker} {filler}");
+        assert!(
+            !text.is_char_boundary(97),
+            "fixture must panic on a byte slice so the char truncation is the fix"
+        );
+        let matches = detector.scan_text(&text, "CLAUDE.md");
+        let context = &matches[0].context;
+        assert!(context.ends_with("..."), "{context}");
+        assert!(context.chars().count() <= 100, "{context}");
+        assert!(!context.contains(marker), "{context}");
+        assert!(context.contains("[REDACTED]"), "{context}");
     }
 }

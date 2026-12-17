@@ -1,3 +1,6 @@
+mod common;
+
+use balerx_core::policy::Policy;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -31,7 +34,10 @@ fn hook(
     payload: &[u8],
     delay: Option<Duration>,
 ) -> (i32, String, String) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_balerx"))
+    let home = common::fixture_dir("fail-safe-hook");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_balerx"));
+    common::isolate_agent_discovery(&mut command, &home);
+    let mut child = command
         .args(["hook", "--event-type", event])
         .env("BALERX_POLICY", policy)
         .env("BALERX_DATA_DIR", data)
@@ -70,10 +76,10 @@ fn hook_allow_without_timeout(policy: &Path, data: &Path, payload: &[u8]) -> (i3
 }
 
 fn doctor(home: &Path, policy: &Path, data: &Path) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_balerx"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_balerx"));
+    common::isolate_agent_discovery(&mut command, home);
+    command
         .arg("doctor")
-        .env("HOME", home)
-        .env("USERPROFILE", home)
         .env("BALERX_POLICY", policy)
         .env("BALERX_DATA_DIR", data)
         .output()
@@ -298,10 +304,10 @@ rules:
         pattern: "**/.env*"
 "#,
     );
-    let output = Command::new(env!("CARGO_BIN_EXE_balerx"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_balerx"));
+    common::isolate_agent_discovery(&mut command, &home);
+    let output = command
         .args(["policy", "edit", "--preset", "balanced"])
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
         .env_remove("BALERX_POLICY")
         .current_dir(&home)
         .output()
@@ -314,9 +320,9 @@ rules:
         "{stdout}"
     );
     let text = fs::read_to_string(&path).expect("policy");
-    let parsed: serde_yaml::Value = serde_yaml::from_str(&text).expect("yaml");
-    assert_eq!(parsed["global"]["fail_open"].as_bool(), Some(false));
-    assert_eq!(parsed["global"]["timeout_ms"].as_i64(), Some(200));
+    let parsed = Policy::from_yaml_str(&text).expect("yaml");
+    assert!(!parsed.global.fail_open);
+    assert_eq!(parsed.global.timeout_ms, 200);
     assert!(text.contains("guard_rm_rf"), "{text}");
     let _ = fs::remove_dir_all(home);
 }
@@ -422,10 +428,10 @@ fn policy_edit_on_rules_only_writes_documented_defaults() {
     fs::create_dir_all(home.join(".balerx")).expect("balerx dir");
     let path = home.join(".balerx").join("policy.yaml");
     write_policy(&path, RULES_ONLY);
-    let output = Command::new(env!("CARGO_BIN_EXE_balerx"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_balerx"));
+    common::isolate_agent_discovery(&mut command, &home);
+    let output = command
         .args(["policy", "edit", "--yes"])
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
         .env_remove("BALERX_POLICY")
         .current_dir(&home)
         .output()
@@ -438,8 +444,8 @@ fn policy_edit_on_rules_only_writes_documented_defaults() {
         "{stdout}"
     );
     let text = fs::read_to_string(&path).expect("policy");
-    let parsed: serde_yaml::Value = serde_yaml::from_str(&text).expect("yaml");
-    assert_eq!(parsed["global"]["fail_open"].as_bool(), Some(true));
-    assert_eq!(parsed["global"]["timeout_ms"].as_i64(), Some(50));
+    let parsed = Policy::from_yaml_str(&text).expect("yaml");
+    assert!(parsed.global.fail_open);
+    assert_eq!(parsed.global.timeout_ms, 50);
     let _ = fs::remove_dir_all(home);
 }

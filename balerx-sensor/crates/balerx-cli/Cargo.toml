@@ -24,11 +24,9 @@ dirs.workspace = true
 ureq.workspace = true
 hostname.workspace = true
 dialoguer.workspace = true
+console.workspace = true
 terminal_size.workspace = true
 glob.workspace = true
-
-[dev-dependencies]
-serde_yaml.workspace = true
 
 [lints]
 workspace = true

@@ -1,3 +1,5 @@
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -11,7 +13,10 @@ fn docs_dir() -> PathBuf {
 }
 
 fn run_help(args: &[&str]) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_balerx"))
+    let home = common::fixture_dir("cli-docs");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_balerx"));
+    common::isolate_agent_discovery(&mut command, &home);
+    let output = command
         .args(args)
         .env("COLUMNS", "100")
         .output()

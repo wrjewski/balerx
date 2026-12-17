@@ -71,15 +71,18 @@ pub enum AgentStatus {
 }
 
 /// Printed when install, policy, or uninstall cannot use the profile directory.
-pub const HOME_REQUIRED: &str =
-    "Home directory is not an absolute path. Set HOME or USERPROFILE to an absolute path.";
+pub const HOME_REQUIRED: &str = "Home directory is not an absolute path. Set BALERX_HOME, HOME, or USERPROFILE to an absolute path.";
 
-/// Profile directory. `HOME` and `USERPROFILE` win so a relocated profile is honored
-/// on every OS. The platform folder is the fallback. Install, policy, and uninstall
-/// all use this function.
+/// Profile directory.
+///
+/// A non-empty `BALERX_HOME` wins, then a non-empty `HOME`, then a non-empty
+/// `USERPROFILE`. An empty value is ignored. The platform folder is the
+/// fallback. On Windows that folder is the Known Folder profile, which ignores
+/// `HOME` and `USERPROFILE`. Install, policy, and uninstall all use this function.
 #[must_use]
 pub fn home_dir() -> Option<PathBuf> {
     home_dir_from(
+        std::env::var_os("BALERX_HOME"),
         std::env::var_os("HOME"),
         std::env::var_os("USERPROFILE"),
         dirs::home_dir(),
@@ -89,11 +92,12 @@ pub fn home_dir() -> Option<PathBuf> {
 /// Same order as [`home_dir`], with the platform folder passed in.
 #[must_use]
 pub fn home_dir_from(
+    balerx_home: Option<std::ffi::OsString>,
     home: Option<std::ffi::OsString>,
     user_profile: Option<std::ffi::OsString>,
     fallback: Option<PathBuf>,
 ) -> Option<PathBuf> {
-    for value in [home, user_profile].into_iter().flatten() {
+    for value in [balerx_home, home, user_profile].into_iter().flatten() {
         if !value.is_empty() {
             return Some(PathBuf::from(value));
         }
@@ -596,11 +600,8 @@ impl AgentDefinition {
                 path_str.replacen('~', &home.to_string_lossy(), 1)
             }
         } else if cfg!(windows) && path_str.contains("%APPDATA%") {
-            if let Ok(appdata) = std::env::var("APPDATA") {
-                path_str.replace("%APPDATA%", &appdata)
-            } else {
-                return None;
-            }
+            let appdata = appdata_dir()?;
+            path_str.replace("%APPDATA%", &appdata)
         } else {
             path_str.to_string()
         };
@@ -640,15 +641,37 @@ impl AgentDefinition {
     }
 }
 
+/// `%APPDATA%` replacement. A non-empty `BALERX_APPDATA` wins. An empty value is ignored.
+fn appdata_dir() -> Option<String> {
+    for key in ["BALERX_APPDATA", "APPDATA"] {
+        if let Ok(value) = std::env::var(key) {
+            if !value.is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod home_tests {
     use super::*;
 
     #[test]
-    fn home_dir_prefers_home_then_userprofile_then_fallback() {
+    fn home_dir_prefers_balerx_home_then_home_then_userprofile_then_fallback() {
         let fallback = PathBuf::from("/passwd");
         assert_eq!(
             home_dir_from(
+                Some("/from-balerx".into()),
+                Some("/from-home".into()),
+                Some("/from-profile".into()),
+                Some(fallback.clone())
+            ),
+            Some(PathBuf::from("/from-balerx"))
+        );
+        assert_eq!(
+            home_dir_from(
+                Some("".into()),
                 Some("/from-home".into()),
                 Some("/from-profile".into()),
                 Some(fallback.clone())
@@ -656,18 +679,28 @@ mod home_tests {
             Some(PathBuf::from("/from-home"))
         );
         assert_eq!(
-            home_dir_from(None, Some("/from-profile".into()), Some(fallback.clone())),
+            home_dir_from(
+                None,
+                None,
+                Some("/from-profile".into()),
+                Some(fallback.clone())
+            ),
             Some(PathBuf::from("/from-profile"))
         );
         assert_eq!(
-            home_dir_from(Some("".into()), Some("".into()), Some(fallback.clone())),
+            home_dir_from(
+                None,
+                Some("".into()),
+                Some("".into()),
+                Some(fallback.clone())
+            ),
             Some(PathBuf::from("/passwd"))
         );
         assert_eq!(
-            home_dir_from(Some("relative".into()), None, Some(fallback)),
+            home_dir_from(None, Some("relative".into()), None, Some(fallback)),
             Some(PathBuf::from("relative"))
         );
-        assert!(home_dir_from(None, None, None).is_none());
+        assert!(home_dir_from(None, None, None, None).is_none());
     }
 
     #[test]

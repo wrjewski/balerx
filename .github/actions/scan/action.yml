@@ -2,7 +2,7 @@ name: Balerx Gate scan
 description: Download a prebuilt balerx release, scan the workspace, and upload SARIF.
 inputs:
   version:
-    description: Release version without a leading v, for example 0.2.0. Empty uses the latest release.
+    description: Release version without a leading v, for example 0.2.1. Empty uses the latest release.
     required: false
     default: ''
   path:
@@ -26,36 +26,21 @@ runs:
         BALERX_VERSION: ${{ inputs.version }}
       run: |
         set -euo pipefail
-        os=$(uname -s)
-        arch=$(uname -m)
-        case "$os" in
-          Linux | linux) os_name=linux ;;
-          Darwin | macOS | macos) os_name=darwin ;;
-          MINGW* | MSYS* | CYGWIN*) os_name=windows ;;
-          *) echo "Unsupported operating system: $os" >&2; exit 1 ;;
-        esac
-        case "$arch" in
-          x86_64 | amd64 | AMD64 | x64) arch_name=x86_64 ;;
-          aarch64 | arm64 | ARM64) arch_name=aarch64 ;;
-          *) echo "Unsupported architecture: $arch" >&2; exit 1 ;;
-        esac
-        case "$os_name" in
-          linux) target="${arch_name}-unknown-linux-gnu" ;;
-          darwin) target="${arch_name}-apple-darwin" ;;
-          windows) target="${arch_name}-pc-windows-msvc" ;;
-        esac
-        if [ "$os_name" = windows ]; then
-          asset="balerx-${target}.zip"
-        else
-          asset="balerx-${target}.tar.gz"
-        fi
-        repo="wrjewski/balerx"
+        # shellcheck disable=SC1091
+        BALERX_INSTALL_LIB=1 . "${GITHUB_WORKSPACE}/install.sh"
         if [ -n "${BALERX_VERSION}" ]; then
+          if ! balerx_version_ok "$BALERX_VERSION"; then
+            echo "version must be a release version like 1.2.3 or v1.2.3." >&2
+            exit 1
+          fi
           version=${BALERX_VERSION#v}
-          base="https://github.com/${repo}/releases/download/v${version}"
+          tag="v${version}"
         else
-          base="https://github.com/${repo}/releases/latest/download"
+          tag=$(balerx_latest_tag)
         fi
+        base="https://github.com/${BALERX_PUBLIC_REPO}/releases/download/${tag}"
+        target=$(balerx_target)
+        asset=$(balerx_asset "$target")
         work=$(mktemp -d)
         curl --fail --location --silent --show-error "${base}/SHA256SUMS" --output "${work}/SHA256SUMS"
         curl --fail --location --silent --show-error "${base}/${asset}" --output "${work}/${asset}"
@@ -69,26 +54,24 @@ runs:
           echo "Checksum verification failed for ${asset}." >&2
           exit 1
         fi
-        if command -v cosign >/dev/null 2>&1; then
-          curl --fail --location --silent --show-error "${base}/SHA256SUMS.bundle" --output "${work}/SHA256SUMS.bundle"
-          identity="^https://github.com/${repo}/\\.github/workflows/release\\.yml@refs/tags/v"
-          (
-            cd "$work"
-            cosign verify-blob \
-              --bundle SHA256SUMS.bundle \
-              --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-              --certificate-identity-regexp "$identity" \
-              SHA256SUMS
-          )
+        (
+          cd "$work"
+          balerx_verify_signature "$base" "$asset" "$tag"
+        )
+        stage=$(mktemp -d "${work}/extract.XXXXXX")
+        balerx_extract_archive "${work}/${asset}" "$stage"
+        case "$asset" in
+          *.zip) binary=balerx.exe ;;
+          *) binary=balerx ;;
+        esac
+        if ! balerx_regular_inside "${stage}/${binary}" "$stage"; then
+          echo "The archive did not contain a regular ${binary} file." >&2
+          exit 1
         fi
         dest="${RUNNER_TEMP}/balerx-bin"
         mkdir -p "$dest"
-        if [ "$os_name" = windows ]; then
-          unzip -q "${work}/${asset}" -d "$work"
-          mv "${work}/balerx.exe" "${dest}/balerx.exe"
-        else
-          tar --extract --gzip --file "${work}/${asset}" --directory "$work"
-          mv "${work}/balerx" "${dest}/balerx"
+        mv "${stage}/${binary}" "${dest}/${binary}"
+        if [ "$binary" = balerx ]; then
           chmod 755 "${dest}/balerx"
         fi
         echo "$dest" >> "$GITHUB_PATH"
@@ -124,4 +107,11 @@ runs:
     - name: Apply fail-on
       if: always() && steps.scan.outputs.exit_code != '0'
       shell: bash
-      run: exit "${{ steps.scan.outputs.exit_code }}"
+      env:
+        BALERX_SCAN_EXIT: ${{ steps.scan.outputs.exit_code }}
+      run: |
+        set -euo pipefail
+        case "$BALERX_SCAN_EXIT" in
+          1|2) exit "$BALERX_SCAN_EXIT" ;;
+          *) echo "unexpected scan exit code" >&2; exit 1 ;;
+        esac

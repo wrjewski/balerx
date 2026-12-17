@@ -157,10 +157,13 @@ impl Policy {
     ///
     /// Returns an error if `yaml` is empty or is not a Balerx policy document.
     pub fn from_yaml_str(yaml: &str) -> Result<Self> {
+        if u64::try_from(yaml.len()).unwrap_or(u64::MAX) > crate::read_limit::UNTRUSTED_FILE_LIMIT {
+            anyhow::bail!("Policy file is larger than 1 MiB");
+        }
         if is_blank_policy_yaml(yaml) {
             anyhow::bail!("Policy file is empty");
         }
-        serde_yaml::from_str(strip_bom(yaml)).context("Failed to parse policy YAML")
+        crate::yaml::from_str(strip_bom(yaml)).context("Failed to parse policy YAML")
     }
 
     /// Loads a policy from a file.
@@ -170,8 +173,7 @@ impl Policy {
     /// Returns an error if the file cannot be read, is empty, or is not YAML.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let content = fs::read_to_string(path)
-            .with_context(|| format!("Failed to read policy file: {}", path.display()))?;
+        let content = read_policy_body(path)?;
         Self::from_yaml_str(&content)
             .with_context(|| format!("Failed to parse policy file: {}", path.display()))
     }
@@ -185,10 +187,7 @@ impl Policy {
         let Some(path) = path else {
             return PolicyFile::Missing;
         };
-        if !path.exists() {
-            return PolicyFile::Missing;
-        }
-        match fs::read_to_string(path) {
+        match read_policy_body(path) {
             Ok(content) => {
                 if is_blank_policy_yaml(&content) {
                     return PolicyFile::Empty {
@@ -203,10 +202,18 @@ impl Policy {
                     },
                 }
             }
-            Err(error) => PolicyFile::Invalid {
-                path: path.to_path_buf(),
-                message: error.to_string(),
-            },
+            Err(error) => {
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                {
+                    return PolicyFile::Missing;
+                }
+                PolicyFile::Invalid {
+                    path: path.to_path_buf(),
+                    message: error.to_string(),
+                }
+            }
         }
     }
 
@@ -216,7 +223,7 @@ impl Policy {
     ///
     /// Returns an error if the policy cannot be serialized or written to disk.
     pub fn to_file(&self, path: impl AsRef<Path>) -> Result<()> {
-        let content = serde_yaml::to_string(self).context("Failed to serialize policy")?;
+        let content = crate::yaml::to_string(self).context("Failed to serialize policy")?;
 
         fs::write(path.as_ref(), content)
             .with_context(|| format!("Failed to write policy file: {}", path.as_ref().display()))
@@ -416,14 +423,33 @@ fn strip_bom(text: &str) -> &str {
     text.strip_prefix('\u{feff}').unwrap_or(text)
 }
 
+fn read_policy_body(path: &Path) -> Result<String> {
+    let root = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    match crate::read_limit::read_untrusted(path, root) {
+        crate::read_limit::UntrustedRead::Text(content) => Ok(content),
+        crate::read_limit::UntrustedRead::Skip(crate::read_limit::ReadSkip::TooLarge) => {
+            anyhow::bail!("Policy file is larger than 1 MiB")
+        }
+        crate::read_limit::UntrustedRead::Skip(crate::read_limit::ReadSkip::SymlinkEscapes) => {
+            anyhow::bail!("Policy file is a symlink outside its directory")
+        }
+        crate::read_limit::UntrustedRead::Io(error) => {
+            Err(error).with_context(|| format!("Failed to read policy file: {}", path.display()))
+        }
+    }
+}
+
 fn is_blank_policy_yaml(yaml: &str) -> bool {
     let yaml = strip_bom(yaml);
     if yaml.trim().is_empty() {
         return true;
     }
     matches!(
-        serde_yaml::from_str::<serde_yaml::Value>(yaml),
-        Ok(serde_yaml::Value::Null)
+        crate::yaml::from_str::<crate::yaml::Value>(yaml),
+        Ok(crate::yaml::Value::Null)
     )
 }
 
@@ -1240,6 +1266,79 @@ mod tests {
             let error = Policy::from_yaml_str(yaml).expect_err("empty");
             assert!(error.to_string().contains("empty"), "{yaml:?} -> {error}");
         }
+    }
+
+    #[test]
+    fn malformed_yaml_is_rejected() {
+        for yaml in ["version: [\n", "rules: [}\n", "\"unterminated", "{\n"] {
+            let error = Policy::from_yaml_str(yaml).expect_err("malformed");
+            let message = error.to_string();
+            assert!(
+                message.contains("Failed to parse policy YAML"),
+                "{yaml:?} -> {message}"
+            );
+            assert!(!message.contains("empty"), "{yaml:?} -> {message}");
+        }
+    }
+
+    #[test]
+    fn emitted_yaml_matches_previous_layout() {
+        let policy = Policy {
+            version: "1.0.0".to_string(),
+            global: GlobalSettings {
+                fail_open: true,
+                timeout_ms: 250,
+            },
+            rules: vec![PolicyRule {
+                id: "deny_aws_credentials".to_string(),
+                description: "Deny AWS credential files".to_string(),
+                enabled: true,
+                action: PolicyAction::Deny,
+                conditions: vec![Condition::PathPattern {
+                    pattern: "**/.aws/credentials".to_string(),
+                }],
+            }],
+        };
+        let yaml = crate::yaml::to_string(&policy).expect("yaml");
+        // Compact lists, plain scalars, and the trailing newline match
+        // serde_yaml 0.9.34. A scalar that starts with `*` is double-quoted.
+        // serde_yaml 0.9.34 wrote that pattern in single quotes, and
+        // serde-saphyr has no option that prefers single quotes without
+        // quoting every string.
+        assert_eq!(
+            yaml,
+            "\
+version: 1.0.0
+global:
+  fail_open: true
+  timeout_ms: 250
+rules:
+- id: deny_aws_credentials
+  description: Deny AWS credential files
+  enabled: true
+  action: deny
+  conditions:
+  - type: path_pattern
+    pattern: \"**/.aws/credentials\"
+"
+        );
+        let parsed = Policy::from_yaml_str(&yaml).expect("round trip");
+        assert_eq!(parsed.rules[0].id, "deny_aws_credentials");
+        assert!(parsed.global.fail_open);
+        assert_eq!(parsed.global.timeout_ms, 250);
+
+        let empty = Policy {
+            version: "1.0.0".to_string(),
+            global: GlobalSettings {
+                fail_open: false,
+                timeout_ms: 50,
+            },
+            rules: Vec::new(),
+        };
+        assert_eq!(
+            crate::yaml::to_string(&empty).expect("empty yaml"),
+            "version: 1.0.0\nglobal:\n  fail_open: false\n  timeout_ms: 50\nrules: []\n"
+        );
     }
 
     #[test]

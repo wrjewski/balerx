@@ -13,41 +13,49 @@ The scanner does not start MCP servers. It does not read your prompts. A normal 
 
 `balerx scan` reads agent config files it can open, plus the current directory when it looks for suspicious instruction text. Findings store a redacted secret (a short prefix and `REDACTED`) rather than the secret itself. Credentials in MCP server URLs, meaning userinfo and sensitive query parameters, are redacted in terminal, JSON, SARIF, HTML, the lockfile, and upload. Userinfo is taken from the `@` in the authority only, so a path such as `/pkg@latest` stays. A `/` inside what looks like userinfo ends the authority, so that value is a path and is not redacted. Values that appear only in a URL path are not redacted.
 
-Prompt text is not collected. Tool-argument capture is off. The activity log is metadata only: time, agent, action, resource path, and the allow or deny decision. `balerx upload` also deletes `tool_args` from each log line before the request. This version has no flag that turns prompt or tool-argument capture on.
+Prompt text is not collected. Tool-argument capture is off. The activity log is metadata: time, agent, action, a resource (a file path or a URL), and the allow or deny decision. Shell commands are redacted before they are stored, before `balerx log` prints them, and again before upload. Paths under the home directory are stored home-relative (`~/...`). `balerx upload` deletes `tool_args` from each log line and redacts secrets in the remaining fields. An opt-in activity upload also sends the machine hostname, the OS user, and the working directory. This version has no flag that turns prompt or tool-argument capture on.
 
 Nothing is uploaded unless you run `balerx upload` or `balerx policy pull` with an API URL and an API key. `balerx version --check` and `balerx self-update --check` are the only other network commands. Each sends one HTTPS GET to the public GitHub releases API and includes no account or machine data. They do not run unless you pass `--check`.
 
 ## Install
 
-Supported platforms are Windows, macOS, and Linux. The commands are the same on each. Prebuilt binaries are GitHub Releases. The current scanner version is 0.2.0.
+Supported platforms are Windows, macOS, and Linux. The commands are the same on each. Prebuilt binaries are GitHub Releases. The current scanner version is 0.2.1.
 
 ### Prebuilt binary
 
-`BALERX_REPO` defaults to `wrjewski/balerx`. The scripts download `https://github.com/wrjewski/balerx/releases/latest/download/` and check `SHA256SUMS` before installing. Set `BALERX_VERSION` (for example `0.2.0`) to download that tag instead of the latest release. If `cosign` is on `PATH`, the script also verifies `SHA256SUMS.bundle` (keyless Sigstore). Without `cosign`, the checksum check is the whole verification. If the checksum file is missing, the script prints the `cargo install` command below and exits.
+The scripts download only from `https://github.com/wrjewski/balerx/releases/`. `BALERX_REPO` and `BALERX_RELEASE_BASE_URL` are ignored. Set `BALERX_VERSION` to any `vX.Y.Z` release tag (the leading `v` is optional) to pin a release; anything else is rejected. The script checks `SHA256SUMS`. When `cosign` is on `PATH`, it verifies `SHA256SUMS.bundle` against the wrjewski/balerx release workflow for that exact tag. When `cosign` is missing and `gh` can verify artifact attestations, the script uses `gh attestation verify` with the release workflow and the same tag. Otherwise it prints a warning and keeps the checksum check. If the checksum file is missing, the script prints the `cargo install` command below and exits.
 
-Linux or macOS, into `$HOME/.local/bin`:
+Linux or macOS, into `$HOME/.local/bin`. The script is saved outside the current directory. This is the same command `balerx self-update` prints:
 
 ```bash
-curl -fsSL "https://raw.githubusercontent.com/wrjewski/balerx/main/install.sh" -o install.sh
-sh install.sh
+f="$(mktemp "${TMPDIR:-/tmp}/balerx-install.XXXXXX")" && curl -fsSL https://raw.githubusercontent.com/wrjewski/balerx/main/install.sh -o "$f" && sh "$f"
 balerx --version
 ```
 
-Windows, into `%LOCALAPPDATA%\balerx` (`balerx.exe`):
+Windows, into `%LOCALAPPDATA%\balerx` (`balerx.exe`).
+
+The simplest command works from any directory, including an elevated PowerShell started in `C:\Windows\System32`:
 
 ```powershell
-Invoke-WebRequest "https://raw.githubusercontent.com/wrjewski/balerx/main/install.ps1" -OutFile install.ps1
-powershell -ExecutionPolicy Bypass -File .\install.ps1
+irm -UseBasicParsing https://balerxgate.com/install.ps1 | iex
 balerx --version
 ```
 
-This is the same command `balerx self-update` prints. https://balerxgate.com/install.ps1 is the same script, so `irm https://balerxgate.com/install.ps1 | iex` also works. `irm ... | iex` adds `balerx` to this window. `powershell -ExecutionPolicy Bypass -File .\install.ps1` updates that child process only, so open a new terminal afterward, or use `irm ... | iex`.
+https://balerxgate.com/install.ps1 is the same script as the GitHub copy. `irm ... | iex` adds `balerx` to this window.
+
+`balerx self-update` prints this command. It saves a new file under `$env:TEMP` and does not write `install.ps1` into the current directory. `if ($?)` runs the installer only when the download succeeds:
+
+```powershell
+$f = Join-Path $env:TEMP ("balerx-install-" + [guid]::NewGuid() + ".ps1"); Invoke-WebRequest -UseBasicParsing "https://raw.githubusercontent.com/wrjewski/balerx/main/install.ps1" -OutFile $f -ErrorAction Stop; if ($?) { powershell -ExecutionPolicy Bypass -File $f }
+```
+
+`-ExecutionPolicy Bypass` applies only to that one installer process. That process updates its own `PATH`. This window does not, so open a new terminal afterward, or use `irm ... | iex`.
 
 The archive names are `balerx-x86_64-unknown-linux-gnu.tar.gz`, `balerx-aarch64-unknown-linux-gnu.tar.gz`, `balerx-x86_64-apple-darwin.tar.gz`, `balerx-aarch64-apple-darwin.tar.gz`, `balerx-x86_64-pc-windows-msvc.zip`, and `balerx-aarch64-pc-windows-msvc.zip`. The Windows executable is not Authenticode-signed. `SHA256SUMS` is signed. See Troubleshooting for SmartScreen.
 
 ### Build from source
 
-Install [rustup](https://rustup.rs/). The `balerx-sensor/rust-toolchain.toml` file selects nightly, which `rustup` installs when you build inside that directory.
+Install [rustup](https://rustup.rs/). The `balerx-sensor/rust-toolchain.toml` file selects Rust 1.95.0, which `rustup` installs when you build inside that directory.
 
 From any directory:
 
@@ -69,14 +77,14 @@ cargo build --locked --release
 .\target\release\balerx.exe --version
 ```
 
-`balerx 0.2.0` is the expected first line. Add `target/release` to your `PATH`, or copy the binary to a directory already on `PATH`.
+`balerx 0.2.1` is the expected first line. Add `target/release` to your `PATH`, or copy the binary to a directory already on `PATH`.
 
 `balerx setup` and `balerx policy init` print a banner before the checklist. A color terminal at least 70 columns wide shows the dragon mark and a BALERX GATE wordmark. A narrower terminal prints one line. `NO_COLOR`, `--no-color`, and a pipe print this plain text. `balerx scan`, `balerx hook`, `--help`, and `--version` leave the banner out. The installers print the same banner on the Installed screen.
 
 ```text
 Balerx Gate
 Security for AI agents
-v0.2.0
+v0.2.1
 ```
 
 ## Quick start
@@ -87,7 +95,32 @@ Run the scan from a project directory, or from your home directory if you want t
 balerx scan
 ```
 
-This report is from a real run. The directory contained a Cursor `.cursor/mcp.json` with an unpinned `npx` package and an `http://` MCP URL. The machine name is replaced with `workstation`. Default info logs on stderr are omitted here; set `RUST_LOG=error` to hide them. The process exited 1 because of the high finding.
+On a terminal, that command prints one live line per phase, then a summary that fits on one screen. `✓` means the phase finished. `⚠` means a config could not be read or the instruction-file scan failed. The same Cursor config (unpinned `npx` package and an `http://` MCP URL) looks like this. The process still exits 1 because of the high finding.
+
+```text
+✓ Discovering agents    1 agent
+✓ Cursor                2 findings
+✓ Processes             none running
+✓ Guard hooks           0 findings
+✓ Instruction files     0 findings
+
+Balerx Gate  MEDIUM  14/100
+
+1 agent scanned · 2 findings · 1 high · 1 medium
+
+Cursor                2 findings
+
+Top findings
+  HIGH      MCP server 'remote' uses plain HTTP URL: http://example.com/mcp  Cursor  MCP-REMOTE-001
+  MEDIUM    MCP server 'filesystem' uses unpinned package: some-mcp-server  Cursor  MCP-SUPPLY-001
+
+Next: balerx scan --details
+      balerx scan --html report.html
+```
+
+`balerx scan --details` prints every finding. A report taller than the terminal opens `$PAGER` (`less -R`, then `more`, then a built-in page prompt). The summary is printed again after the pager. `--no-pager` prints the findings inline. `--plain`, `--format text`, a pipe, and `TERM=dumb` print the full boxed report below and do not page it. `NO_COLOR` and `--no-color` turn color off. An unset `TERM` still uses the live view.
+
+The boxed report is from a real run of that Cursor config. The machine name is replaced with `workstation`. Default info logs on stderr are omitted here; set `RUST_LOG=error` to hide them. On a terminal the scanner already keeps tracing at error unless `RUST_LOG` is set.
 
 ```text
 ╔═════════════════════════════════════════════════════════════════════╗
@@ -167,8 +200,11 @@ Flags below are the ones `balerx <command> --help` prints. `-h` and `--help` exi
 
 | Command | What it does |
 | --- | --- |
-| `balerx scan [PATH]` | Discover agents and report config findings. A path scans that directory or one config file. Nothing is uploaded. |
-| `balerx scan --format json\|sarif\|text` | Write that report to stdout. |
+| `balerx scan [PATH]` | Discover agents and report config findings. On a terminal this is live progress plus a one-screen summary. A path scans that directory or one config file. Nothing is uploaded. |
+| `balerx scan --details` | Print every finding. On a terminal, a report taller than the screen opens a pager. The summary stays on screen after the pager. |
+| `balerx scan --no-pager` | Print findings instead of opening a pager. |
+| `balerx scan --plain` | Print the full text report. Skip live progress and the pager. |
+| `balerx scan --format json\|sarif\|text` | Write that report to stdout. `text` is the full report, including on a terminal. |
 | `balerx scan --fail-on <SEVERITY>` | Exit 1 at or above `critical`, `high`, `medium`, `low`, or `info`. |
 | `balerx scan --fail-on-unreadable` | Exit 1 when a config file could not be read. |
 | `balerx scan --json <FILE>` | Also write findings JSON. |
@@ -183,7 +219,7 @@ Flags below are the ones `balerx <command> --help` prints. `-h` and `--help` exi
 | `balerx completions <SHELL>` | Print a completion script for `bash`, `zsh`, `fish`, or `powershell`. |
 | `balerx version` | Print the version. `balerx --version` and `-V` do the same and stay offline. |
 | `balerx version --check` | Compare this version with the latest stable GitHub release. One request. Off unless you pass `--check`. `--json` prints the result. |
-| `balerx self-update` | Print the current version and the public install command for this OS. Windows prints the PowerShell installer. macOS and Linux print curl and sh. It does not download or replace the binary. |
+| `balerx self-update` | Print the current version and the public install command for this OS. Windows prints the PowerShell installer saved under `$env:TEMP`. macOS and Linux print curl and sh, with the script saved by `mktemp`. It does not download or replace the binary. |
 | `balerx self-update --check` | Same release check as `balerx version --check`. The `Update:` line and `--json` `install_command` match this OS. `--json` requires `--check`. |
 | `balerx lock` | Write `balerx.lock` in the current directory. MCP servers, a config content hash of the raw config, and home-relative paths are recorded. Command and args are stored redacted. Remote URL and whether auth is present are stored separately from the per-server hash. The hostname is omitted. Re-run `balerx lock` after upgrading so older files pick up `url`/`auth`. |
 | `balerx lock -o, --output <PATH>` | Write the lockfile somewhere else. |
@@ -302,7 +338,7 @@ jobs:
           sarif-file: balerx.sarif
 ```
 
-`version` pins a release (`0.2.0`). Leave it empty to use the latest release. The action lives at `.github/actions/scan` in https://github.com/wrjewski/balerx.
+`version` pins a release (`0.2.1`). Leave it empty to use the latest release. The action lives at `.github/actions/scan` in https://github.com/wrjewski/balerx.
 
 ## Agents and rules
 
@@ -383,7 +419,9 @@ The activity log is `activity.jsonl` under the OS local data directory:
 
 **Proxy.** `balerx scan`, `setup`, `uninstall`, `policy show`, `policy edit`, `doctor`, `completions`, and `self-update` without `--check` do not use the network. `balerx upload` and `balerx policy pull` use the first of `ALL_PROXY`, `HTTPS_PROXY`, and `HTTP_PROXY` (lowercase names work too). `version --check` and `self-update --check` use those same variables for one request to `api.github.com`. `NO_PROXY` skips matching hosts. The Windows system proxy setting is not read. A proxy that refuses an upload or policy pull fails that command with `Upload failed:` or `Policy pull failed:`. A refused proxy on the update check prints a message and exits 0. Upload and policy pull also refuse plain `http://` to a non-loopback host unless `--allow-insecure` is set, and they time out the connect after 10 seconds and the read after 20 seconds.
 
-**`self-update` printed a curl command on Windows.** PowerShell `curl` is an alias for `Invoke-WebRequest` and rejects `-fsSL`. `install.sh` is not for Windows. `balerx self-update` and `version --check` now print `Invoke-WebRequest "https://raw.githubusercontent.com/wrjewski/balerx/main/install.ps1" -OutFile install.ps1; powershell -ExecutionPolicy Bypass -File .\install.ps1`. `-ExecutionPolicy Bypass` applies only to that one installer process. macOS and Linux still print the curl/sh command. The `Release notes:` line is unchanged.
+**`self-update` printed a curl command on Windows.** PowerShell `curl` is an alias for `Invoke-WebRequest` and rejects `-fsSL`. `install.sh` is not for Windows. `balerx self-update` and `version --check` print `$f = Join-Path $env:TEMP ("balerx-install-" + [guid]::NewGuid() + ".ps1"); Invoke-WebRequest -UseBasicParsing "https://raw.githubusercontent.com/wrjewski/balerx/main/install.ps1" -OutFile $f -ErrorAction Stop; if ($?) { powershell -ExecutionPolicy Bypass -File $f }`. `-ExecutionPolicy Bypass` applies only to that one installer process. macOS and Linux print `f="$(mktemp "${TMPDIR:-/tmp}/balerx-install.XXXXXX")" && curl -fsSL https://raw.githubusercontent.com/wrjewski/balerx/main/install.sh -o "$f" && sh "$f"`. The `Release notes:` line is unchanged.
+
+**`Access to the path ... is denied`.** `Invoke-WebRequest -OutFile install.ps1` writes into the current directory. An elevated PowerShell often starts in `C:\Windows\System32`, which is not writable, so the download fails with `UnauthorizedAccessException` and `.\install.ps1` is never created. Use `irm -UseBasicParsing https://balerxgate.com/install.ps1 | iex`, or the `$env:TEMP` command above.
 
 **`install.sh` says there is no release.** The checksum download failed. Build from source with the `cargo install` command above.
 

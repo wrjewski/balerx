@@ -6,6 +6,9 @@
 balerx scan
 balerx scan .
 balerx scan ./mcp.json
+balerx scan --details
+balerx scan --plain
+balerx scan --details --no-pager
 balerx scan --format json
 balerx scan --format sarif
 balerx scan --fail-on high
@@ -16,7 +19,13 @@ balerx scan --write-baseline baseline.json
 balerx scan --exclude '**/.cursor/**'
 ```
 
-`scan` accepts an optional path. A directory is the poison-scan root and the folder where the scanner looks for known project config names (`.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`, `.claude/settings.json`, `.claude.json`, `.kiro/settings/mcp.json`, `opencode.json`). Nested copies of those files are not walked. Instruction-file checks still recurse in that directory. A file is scanned as one config. Logs and tracing go to stderr. `--quiet` (`-q`) turns tracing off and skips the terminal report. Color is off when `NO_COLOR` or `--no-color` is set, or stdout is not a terminal. The timestamp is the local clock.
+`scan` accepts an optional path. A directory is the poison-scan root and the folder where the scanner looks for known project config names (`.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`, `.claude/settings.json`, `.claude.json`, `.kiro/settings/mcp.json`, `opencode.json`). Nested copies of those files are not walked. Instruction-file checks still recurse in that directory. A file is scanned as one config. Logs and tracing go to stderr. `--quiet` (`-q`) turns tracing off and skips the terminal report. The timestamp is the local clock.
+
+On an interactive terminal (stdout is a TTY, `TERM` is not `dumb`, and `--plain` is not set) the scan prints one live line per phase. A spinner resolves to `✓` or `⚠` and a count, for example `✓ Cursor                2 findings`. `⚠` means a config could not be read or the instruction-file scan failed. Findings themselves still use `✓`. The lines that follow are a one-screen summary: risk label, severity counts, agents, the top findings, and a next step (`balerx scan --details`, or the HTML file when `--html` was set). Progress counts are the findings from that phase, before `--exclude` and `--baseline`. The summary uses the filtered totals. Tracing stays at error unless `RUST_LOG` is set, so info logs do not cover the live line. A pipe still defaults to info.
+
+`--details` prints the full text report after the live lines. When that report is taller than the terminal and stdin is a TTY, it opens `$PAGER`. An empty `PAGER` turns paging off. `less` is given `-R` unless it already has a raw flag. If `PAGER` is unset, the scanner tries `less -R`, then `more`, then a built-in page prompt (`-- More --`, `q` to quit), including on Windows when those programs are missing. The summary is printed after the pager, so it is what remains on screen. `--no-pager` prints the full report inline. `--plain` and `--format text` print the full text report with no live lines and no pager.
+
+A pipe, CI, `TERM=dumb`, `--format json`, `--format sarif`, and `--quiet` keep the previous stdout bytes. `--details`, `--plain`, and `--no-pager` do not change those bytes. Color is off when `NO_COLOR` or `--no-color` is set, stdout is not a terminal, or `TERM=dumb`. An unset `TERM` (common in Windows Terminal) still uses the interactive view. The GitHub Action still passes `--quiet` and `--format sarif`.
 
 When `~/.balerx/policy.yaml` is missing, stderr includes `No policy set yet. Run: balerx setup`. `--quiet` hides that line. The GitHub Action passes `--quiet`. The scan does not open the checklist.
 
@@ -51,7 +60,7 @@ balerx diff --fail-on high
 
 ## Output
 
-- Terminal: summary, findings, and suggested fixes.
+- Terminal: live progress and a one-screen summary. `--details` adds the full findings, in a pager when they are taller than the screen. `--plain`, `--format text`, a pipe, and `TERM=dumb` print the full text report (summary box, findings, and suggested fixes) with no pager.
 - JSON: device, agents, and findings. `rule_id` is the rule code (the same value as SARIF `ruleId`). Secret values are redacted.
 - SARIF 2.1.0: for code scanning. The report's `informationUri` is `https://github.com/wrjewski/balerx`. `driver.rules` lists each rule that fired, with that rule's summary, `name`, `helpUri`, and `security-severity` (the highest finding for that rule). Result locations use a path relative to the working directory when the file is under it. A file under the home directory and outside the working directory is `~/...` rather than an absolute path. `region.startLine` is set when the finding has a line. Each result includes `partialFingerprints.balerx/v1` (rule, path, line, title, and JSON key or server name). Path aliases of the same finding share that identity; two secrets in one file do not. Fingerprints never include a secret value.
 - HTML: a single-file report.
@@ -98,9 +107,17 @@ The command stays offline until both a URL and a key are set. Sign up at https:/
 
 ## Presence check
 
-`balerx scan` reports an agent when it finds a configuration file. It also reports an agent that has no configuration file when the editor is installed. On Windows that is a binary under `Program Files`, `Program Files (x86)`, or `%LOCALAPPDATA%`. For Cursor, `~/.cursor` counts as well. A snapshot of running processes then marks an already reported agent as running. The snapshot does not add an agent and does not create a finding.
+`balerx scan` reports an agent when it finds a configuration file. It also reports an agent that has no configuration file when the editor is installed. On Windows that is a binary under `Program Files`, `Program Files (x86)`, or `%LOCALAPPDATA%`, walked three directories deep. On macOS, Cursor is a direct `Cursor.app` child of `/Applications`. For Cursor, `~/.cursor` counts as well. A snapshot of running processes then marks an already reported agent as running. The snapshot does not add an agent and does not create a finding.
 
-`BALERX_DISABLE_PROCESS_DISCOVERY=1` skips that process snapshot. Process names are not used to report an agent. Configuration files and installed binaries are still discovered, and files that are found are still scanned. Guard hooks and policy checks do not read this variable. Tests set it so an editor that is open on the machine is not part of the snapshot. They also point `APPDATA`, `LOCALAPPDATA`, `XDG_CONFIG_HOME`, `ProgramFiles`, and `ProgramFiles(x86)` at temporary directories so a developer profile or an installed `Cursor.exe` does not change the agent list. The variable does not hide a finding.
+`BALERX_DISABLE_PROCESS_DISCOVERY=1` skips that process snapshot. Any other value, including empty, leaves the snapshot on. Process names are not used to report an agent. Configuration files and installed binaries are still discovered, and files that are found are still scanned. Guard hooks and policy checks do not read this variable.
+
+A non-empty `BALERX_HOME` is the profile directory. It wins over `HOME`, `USERPROFILE`, and the platform profile folder. On Windows that folder is the Known Folder profile, which ignores `HOME` and `USERPROFILE`. An empty `BALERX_HOME` is ignored. `~` paths, `~/.cursor`, and Linux and macOS config paths use this directory.
+
+A non-empty `BALERX_APPDATA` replaces `%APPDATA%` in Windows config paths. An empty value is ignored, and then `APPDATA` is used. This does not change `~` paths.
+
+A non-empty `BALERX_INSTALL_ROOT` is the only directory searched for an installed editor binary. On Windows the search is the same three-directory walk used for `Program Files`. On macOS it is a direct `Name.app` child, the same check used for `/Applications`. An empty value is ignored. When it is unset, Windows still searches `Program Files`, `Program Files (x86)`, and `%LOCALAPPDATA%`, and macOS still checks `/Applications`.
+
+These variables do not hide a finding in a file that is still discovered. Tests set `BALERX_HOME`, `BALERX_APPDATA`, and `BALERX_INSTALL_ROOT` to a fixture directory, set `BALERX_DISABLE_PROCESS_DISCOVERY=1`, and set `PATH` to an empty `bin` directory in that fixture. They also point `HOME`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `XDG_CONFIG_HOME`, `ProgramFiles`, and `ProgramFiles(x86)` at the same fixture.
 
 ## What the rules cover
 

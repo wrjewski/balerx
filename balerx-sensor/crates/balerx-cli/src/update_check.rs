@@ -11,14 +11,19 @@ const NOTES_PREFIX: &str = "https://github.com/wrjewski/balerx/releases/";
 const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_BODY_BYTES: u64 = 256 * 1024;
 
-const UNIX_INSTALL_COMMAND: &str = "curl -fsSL https://raw.githubusercontent.com/wrjewski/balerx/main/install.sh -o install.sh && sh install.sh";
-const WINDOWS_INSTALL_COMMAND: &str = r#"Invoke-WebRequest "https://raw.githubusercontent.com/wrjewski/balerx/main/install.ps1" -OutFile install.ps1; powershell -ExecutionPolicy Bypass -File .\install.ps1"#;
+const UNIX_INSTALL_COMMAND: &str = r#"f="$(mktemp "${TMPDIR:-/tmp}/balerx-install.XXXXXX")" && curl -fsSL https://raw.githubusercontent.com/wrjewski/balerx/main/install.sh -o "$f" && sh "$f""#;
+const WINDOWS_INSTALL_COMMAND: &str = r#"$f = Join-Path $env:TEMP ("balerx-install-" + [guid]::NewGuid() + ".ps1"); Invoke-WebRequest -UseBasicParsing "https://raw.githubusercontent.com/wrjewski/balerx/main/install.ps1" -OutFile $f -ErrorAction Stop; if ($?) { powershell -ExecutionPolicy Bypass -File $f }"#;
 
 /// Public installer one-liner for the given OS.
 ///
-/// `windows == true` is the PowerShell form from the README, including
-/// `-ExecutionPolicy Bypass` for that one installer process. `false` is curl/sh.
-/// Tests pass both flags so every CI OS covers both variants.
+/// `windows == true` is the PowerShell form from the README. The script is
+/// saved under `$env:TEMP` with a new name each run. `-UseBasicParsing` avoids
+/// the legacy IE engine on Windows PowerShell 5.1. `if ($?)` runs that file
+/// with `-ExecutionPolicy Bypass` only after the download succeeds, because
+/// `Invoke-WebRequest -ErrorAction Stop` does not abort the rest of a
+/// semicolon one-liner. `false` is curl/sh, with the script saved by `mktemp`
+/// rather than in the current directory. Tests pass both flags so every CI OS
+/// covers both variants.
 pub(crate) fn install_command(windows: bool) -> &'static str {
     if windows {
         WINDOWS_INSTALL_COMMAND
@@ -84,7 +89,7 @@ balerx {version}
 This command does not download or replace the binary.
 Install a published release from https://github.com/wrjewski/balerx :
   {command}
-Pin a release with BALERX_VERSION, for example BALERX_VERSION=0.2.0.
+Pin a release with BALERX_VERSION, for example BALERX_VERSION=0.2.1.
 SHA256SUMS is checked always. If cosign is on PATH, the script also verifies the keyless Sigstore bundle.",
         version = env!("CARGO_PKG_VERSION"),
         command = install_command(windows),
@@ -562,21 +567,31 @@ mod tests {
         let unix = install_command(false);
         assert_eq!(
             unix,
-            "curl -fsSL https://raw.githubusercontent.com/wrjewski/balerx/main/install.sh -o install.sh && sh install.sh"
+            r#"f="$(mktemp "${TMPDIR:-/tmp}/balerx-install.XXXXXX")" && curl -fsSL https://raw.githubusercontent.com/wrjewski/balerx/main/install.sh -o "$f" && sh "$f""#
         );
         assert!(unix.contains("install.sh"));
         assert!(unix.contains("curl -fsSL"));
+        assert!(unix.contains("mktemp"));
+        assert!(!unix.contains("-o install.sh"));
         assert!(!unix.contains("install.ps1"));
         assert!(!unix.contains("Invoke-WebRequest"));
 
         let windows = install_command(true);
         assert_eq!(
             windows,
-            r#"Invoke-WebRequest "https://raw.githubusercontent.com/wrjewski/balerx/main/install.ps1" -OutFile install.ps1; powershell -ExecutionPolicy Bypass -File .\install.ps1"#
+            r#"$f = Join-Path $env:TEMP ("balerx-install-" + [guid]::NewGuid() + ".ps1"); Invoke-WebRequest -UseBasicParsing "https://raw.githubusercontent.com/wrjewski/balerx/main/install.ps1" -OutFile $f -ErrorAction Stop; if ($?) { powershell -ExecutionPolicy Bypass -File $f }"#
         );
         assert!(windows.contains("install.ps1"));
         assert!(windows.contains("Invoke-WebRequest"));
-        assert!(windows.contains(r"powershell -ExecutionPolicy Bypass -File .\install.ps1"));
+        assert!(windows.contains("-UseBasicParsing"));
+        assert!(windows.contains("-ErrorAction Stop"));
+        assert!(windows.contains("[guid]::NewGuid()"));
+        assert!(windows.contains("if ($?)"));
+        assert!(windows.contains("$env:TEMP"));
+        assert!(windows.contains(r"powershell -ExecutionPolicy Bypass -File $f"));
+        assert!(!windows.contains(r"-OutFile install.ps1"));
+        assert!(!windows.contains(r".\install.ps1"));
+        assert!(!windows.contains("'balerx-install.ps1'"));
         assert!(!windows.contains("install.sh"));
         assert!(!windows.contains("curl"));
         assert!(!windows.contains("-fsSL"));

@@ -650,7 +650,7 @@ fn condition(kind: &RuleKind) -> Condition {
 ///
 /// Returns an error if the policy cannot be serialized.
 pub fn to_yaml(policy: &Policy) -> Result<String> {
-    let body = serde_yaml::to_string(policy).context("Failed to serialize policy")?;
+    let body = crate::yaml::to_string(policy).context("Failed to serialize policy")?;
     Ok(format!(
         "# Written by balerx setup. Guard reads this file on each hook call.\n{body}"
     ))

@@ -1,5 +1,7 @@
+mod common;
+
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn temp_dir(label: &str) -> PathBuf {
@@ -15,10 +17,10 @@ fn temp_dir(label: &str) -> PathBuf {
     dir
 }
 
-fn status(home: &PathBuf, work: &PathBuf, extra: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_balerx"))
-        .env("HOME", home)
-        .env("USERPROFILE", home)
+fn status(home: &Path, work: &Path, extra: &[&str]) -> std::process::Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_balerx"));
+    common::isolate_agent_discovery(&mut command, home);
+    command
         .current_dir(work)
         .arg("guard")
         .arg("status")
@@ -184,9 +186,9 @@ fn doctor_exits_nonzero_when_hook_binary_missing() {
         r#"{"command":"/definitely/missing/balerx hook --event-type pre_tool_use"}"#,
     )
     .expect("hook");
-    let output = Command::new(env!("CARGO_BIN_EXE_balerx"))
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
+    let mut command = Command::new(env!("CARGO_BIN_EXE_balerx"));
+    common::isolate_agent_discovery(&mut command, &home);
+    let output = command
         .current_dir(&work)
         .arg("doctor")
         .output()

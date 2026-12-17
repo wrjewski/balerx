@@ -1,10 +1,15 @@
+mod common;
+
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 fn hook(event: &str, payload: &str) -> (i32, String) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_balerx"))
+    let home = common::fixture_dir("hook-payload");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_balerx"));
+    common::isolate_agent_discovery(&mut command, &home);
+    let mut child = command
         .args(["hook", "--event-type", event])
         .env("BALERX_POLICY", "/tmp/balerx-missing-policy.yaml")
         .env("BALERX_DATA_DIR", "/tmp/balerx-hook-test-data")
@@ -102,7 +107,10 @@ fn pre_and_post_log_one_line_each_without_a_false_deny() {
     fs::create_dir_all(&data).expect("data dir");
     let payload = r#"{"tool_name":"Read","tool_use_id":"toolu_env_read","tool_input":{"file_path":"/home/user/app/.env"}}"#;
     let run = |event: &str| {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_balerx"))
+        let home = common::fixture_dir("hook-post");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_balerx"));
+        common::isolate_agent_discovery(&mut command, &home);
+        let mut child = command
             .args(["hook", "--event-type", event])
             .env("BALERX_POLICY", "/tmp/balerx-missing-policy.yaml")
             .env("BALERX_DATA_DIR", &data)

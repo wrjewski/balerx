@@ -488,7 +488,7 @@ pub fn home_relative(path: &Path) -> String {
 /// Windows drive paths compare without regard to ASCII case, and a `\\?\`
 /// prefix is removed so `C:\` and `c:\` name the same directory.
 #[must_use]
-pub(crate) fn portable_uri(path: &str, cwd: Option<&Path>, home: Option<&Path>) -> String {
+pub fn portable_uri(path: &str, cwd: Option<&Path>, home: Option<&Path>) -> String {
     let normalized = normalize_separators(path);
     if let Some(cwd) = cwd {
         let cwd_norm = normalize_separators(&cwd.to_string_lossy());

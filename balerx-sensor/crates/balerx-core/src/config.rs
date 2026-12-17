@@ -284,7 +284,7 @@ fn inspect_toml(path: &Path, content: &str) -> InspectedConfig {
 }
 
 fn inspect_yaml(content: &str) -> InspectedConfig {
-    match serde_yaml::from_str::<Value>(content) {
+    match crate::yaml::from_str::<Value>(content) {
         Ok(value) => {
             let mut inspected = inspect_json(content, &value);
             if inspected
@@ -473,11 +473,12 @@ fn server_issues(name: &str, server: &McpServer) -> Vec<ConfigIssue> {
             issues.push(remote_http_issue(name, &url));
         }
         if is_shell_command(command) {
+            let shown = crate::redaction::redact_command_line(command);
             issues.push(ConfigIssue {
                 server_name: name.to_string(),
                 issue_type: IssueType::ShellExec,
-                description: format!("MCP server '{name}' command is a shell: {command}"),
-                resource: command.clone(),
+                description: format!("MCP server '{name}' command is a shell: {shown}"),
+                resource: shown,
                 line: None,
             });
         }
@@ -1176,6 +1177,30 @@ mod tests {
             .expect("package");
         assert_eq!(identity.name, "@scope/pkg");
         assert_eq!(identity.version, "1.2.3");
+    }
+
+    #[test]
+    fn shell_exec_title_redacts_an_assignment() {
+        let inspected = super::inspect_contents(
+            std::path::Path::new("mcp.json"),
+            r#"{"mcpServers":{"sh":{"command":"/opt/TOKEN=fake-password-1234/bash"}}}"#,
+        );
+        let shell = inspected
+            .issues
+            .iter()
+            .find(|issue| issue.issue_type == super::IssueType::ShellExec)
+            .expect("shell finding");
+        assert!(
+            !shell.description.contains("fake-password-1234"),
+            "{}",
+            shell.description
+        );
+        assert!(
+            !shell.resource.contains("fake-password-1234"),
+            "{}",
+            shell.resource
+        );
+        assert!(shell.description.contains("[REDACTED]"));
     }
 
     #[test]

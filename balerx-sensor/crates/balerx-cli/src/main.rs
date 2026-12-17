@@ -28,6 +28,8 @@ use std::time::{Duration, Instant};
 use tracing::info;
 
 mod banner;
+mod pager;
+mod progress;
 mod setup;
 mod uninstall;
 mod update_check;
@@ -91,6 +93,18 @@ enum Commands {
         /// Quiet mode - only output files, no terminal
         #[arg(short, long)]
         quiet: bool,
+
+        /// Print the full text report and skip live progress
+        #[arg(long)]
+        plain: bool,
+
+        /// Show every finding. On a terminal, a long report opens a pager
+        #[arg(long)]
+        details: bool,
+
+        /// Print findings instead of opening a pager
+        #[arg(long)]
+        no_pager: bool,
 
         /// Skip findings under this path or glob (`**/.cursor/**`). Repeat the flag to skip more than one.
         #[arg(long, value_name = "PATH")]
@@ -251,8 +265,9 @@ enum Commands {
     /// Print the install command for this OS.
     ///
     /// Without `--check`, this prints the install command and does not download or replace the binary.
-    /// Windows prints the PowerShell installer with `-ExecutionPolicy Bypass` for that one process.
-    /// macOS and Linux print curl and sh.
+    /// Windows prints the PowerShell installer saved under `$env:TEMP`, with `-ExecutionPolicy Bypass` for that one process.
+    /// A new file name is used each run, and the installer runs only after the download succeeds.
+    /// macOS and Linux print curl and sh. The script is saved with `mktemp`, not in the current directory.
     /// `--check` makes a single request to the public GitHub releases API.
     /// Every other command stays offline except `upload` and `policy pull`.
     SelfUpdate {
@@ -441,6 +456,7 @@ fn lists_agent_values_on_extra_word(error: &clap::Error) -> bool {
     saw_guard && saw_action
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct ScanOptions {
     path: Option<PathBuf>,
     format: Option<OutputFormat>,
@@ -450,6 +466,9 @@ struct ScanOptions {
     sarif: Option<PathBuf>,
     html: Option<PathBuf>,
     quiet: bool,
+    plain: bool,
+    details: bool,
+    no_pager: bool,
     exclude: Vec<PathBuf>,
     baseline: Option<PathBuf>,
     write_baseline: Option<PathBuf>,
@@ -486,12 +505,8 @@ fn main() -> Result<()> {
     let cli = parse_cli();
     let quiet = std::env::args().any(|arg| arg == "-q" || arg == "--quiet");
     let no_color = cli.no_color || terminal::no_color();
-    let filter = if quiet {
-        tracing_subscriber::EnvFilter::new("off")
-    } else {
-        tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"))
-    };
+    let interactive = command_is_interactive(&cli, no_color);
+    let filter = tracing_filter(quiet, interactive);
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
@@ -510,6 +525,9 @@ fn main() -> Result<()> {
             sarif,
             html,
             quiet,
+            plain,
+            details,
+            no_pager,
             exclude,
             baseline,
             write_baseline,
@@ -523,6 +541,9 @@ fn main() -> Result<()> {
                 sarif,
                 html,
                 quiet,
+                plain,
+                details,
+                no_pager,
                 exclude,
                 baseline,
                 write_baseline,
@@ -611,23 +632,48 @@ fn run_scan(options: ScanOptions) -> Result<()> {
         sarif: sarif_path,
         html: html_path,
         quiet,
+        plain,
+        details,
+        no_pager,
         exclude,
         baseline,
         write_baseline,
     } = options;
     let scan_path = scan_path.as_deref();
+    let mode = scan_presentation(
+        format,
+        quiet,
+        plain,
+        details,
+        no_pager,
+        terminal::no_color(),
+    );
+    let mut progress = match mode {
+        terminal::ScanPresentation::Interactive { color, .. } => progress::Progress::live(color),
+        _ => progress::Progress::off(),
+    };
     info!("Starting Balerx Gate security scan");
 
     let mut result = ScanResult::new();
 
     let discovery = AgentDiscovery::new();
-    let agents = if scan_path.as_ref().is_some_and(|path| path.is_file()) {
+    let file_scan = scan_path.is_some_and(Path::is_file);
+    if !file_scan {
+        progress.begin("Discovering agents");
+    }
+    let agents = if file_scan {
         Vec::new()
     } else {
         let agents = discovery.discover_in(scan_path.filter(|path| path.is_dir()));
         info!("Discovered {} agents", agents.len());
         agents
     };
+    if !file_scan {
+        progress.finish(
+            false,
+            &terminal::count_phrase(agents.len(), "agent", "agents"),
+        );
+    }
 
     for agent in agents {
         result.add_agent(agent);
@@ -670,64 +716,39 @@ fn run_scan(options: ScanOptions) -> Result<()> {
         }
     }
 
-    for (agent_name, config_path) in agent_configs {
-        info!("Scanning config: {:?}", config_path);
-
-        if let Ok(scan_result) = config_scanner.scan_config(&config_path) {
-            for secret in scan_result.secrets_found {
-                let mut finding = Finding::new(
-                    secret_rule(&secret.location),
-                    match secret.severity {
-                        balerx_core::secret::SecretSeverity::Critical => FindingSeverity::Critical,
-                        balerx_core::secret::SecretSeverity::High => FindingSeverity::High,
-                        balerx_core::secret::SecretSeverity::Medium => FindingSeverity::Medium,
-                    },
-                    format!("Secret found: {}", secret.pattern_name),
-                    format!("Found {} in configuration file", secret.pattern_name),
-                )
-                .with_agent(&agent_name)
-                .with_resource(config_resource(&config_path))
-                .with_evidence(&serde_json::json!({
-                    "redacted_value": secret.redacted_value,
-                    "location": secret.location
-                }))
-                .with_fix("Move this secret to a secure credential store (OS keychain, environment variable, or vault)");
-                if let Some(line) = secret.line {
-                    finding = finding.with_line(line);
-                }
-
-                result.add_finding(finding);
-            }
-
-            for issue in scan_result.issues {
-                let (severity, rule_id, fix) = map_config_issue(&issue, &config_path);
-
-                let mut finding = Finding::new(
-                    rule_id,
-                    severity,
-                    issue.description.clone(),
-                    mcp_issue_description(&issue, &config_path),
-                )
-                .with_agent(&agent_name)
-                .with_resource(config_resource(&config_path))
-                .with_evidence(&serde_json::json!({
-                    "server_name": issue.server_name,
-                    "resource": issue.resource
-                }))
-                .with_fix(fix)
-                .with_confidence(Confidence::High);
-                if let Some(line) = issue.line {
-                    finding = finding.with_line(line);
-                }
-
-                result.add_finding(finding);
-            }
-        } else {
-            tracing::warn!("Could not read config {}", config_path.display());
-            record_unreadable_config(&mut result, &agent_name, &config_path);
-        }
+    let scan_root = scan_path.filter(|path| path.is_dir());
+    let phase = ConfigPhase {
+        scanner: &config_scanner,
+        scan_root,
+    };
+    let discovered = result.agents.clone();
+    let mut cursor = 0;
+    for agent in &discovered {
+        finish_config_phase(
+            &mut progress,
+            &mut result,
+            &phase,
+            &agent_configs,
+            &mut cursor,
+            &agent.name,
+            &agent.name,
+        );
+    }
+    while cursor < agent_configs.len() {
+        let name = agent_configs[cursor].0.clone();
+        let label = phase_label(&name, &agent_configs[cursor].1);
+        finish_config_phase(
+            &mut progress,
+            &mut result,
+            &phase,
+            &agent_configs,
+            &mut cursor,
+            &name,
+            &label,
+        );
     }
 
+    progress.begin("Processes");
     let mut process_collector = ProcessCollector::new();
     let all_process_names: Vec<String> = result
         .agents
@@ -756,7 +777,16 @@ fn run_scan(options: ScanOptions) -> Result<()> {
             }
         }
     }
+    let running = running_processes.len();
+    let process_detail = if running == 0 {
+        "none running".to_string()
+    } else {
+        terminal::count_phrase(running, "running", "running")
+    };
+    progress.finish(false, &process_detail);
 
+    progress.begin("Guard hooks");
+    let guard_before = result.findings.len();
     for agent in result.agents.clone() {
         if matches!(agent.definition_id.as_str(), "claude-code" | "cursor")
             && !agent.config_paths.is_empty()
@@ -788,46 +818,72 @@ fn run_scan(options: ScanOptions) -> Result<()> {
             }
         }
     }
+    progress.finish(
+        false,
+        &terminal::phase_detail(result.findings.len() - guard_before, 0),
+    );
 
+    progress.begin("Instruction files");
+    let instruction_before = result.findings.len();
+    let instruction_skipped = result.summary.skipped;
+    let mut instruction_warning = false;
     let poison_detector = PoisonDetector::new()?;
     let poison_root = scan_path
         .filter(|path| path.is_dir())
         .map(std::path::Path::to_path_buf)
         .or_else(|| std::env::current_dir().ok());
     if let Some(current_dir) = poison_root {
-        if let Ok(poison_matches) = poison_detector.scan_directory(&current_dir) {
-            for poison in poison_matches {
-                let rule = if poison.pattern_name == "Data Exfiltration" {
-                    RuleId::ToolPoisonExfiltration
-                } else {
-                    RuleId::ToolPoisonHiddenInstructions
-                };
-                let mut finding = Finding::new(
-                    rule,
-                    match poison.severity {
-                        balerx_core::poison::PoisonSeverity::Critical => FindingSeverity::Critical,
-                        balerx_core::poison::PoisonSeverity::High => FindingSeverity::High,
-                        balerx_core::poison::PoisonSeverity::Medium => FindingSeverity::Medium,
-                    },
-                    format!("Suspicious instruction detected: {}", poison.pattern_name),
-                    "Found potentially malicious pattern in agent configuration file".to_string(),
-                )
-                .with_resource(config_resource(Path::new(&poison.location)))
-                .with_evidence(&serde_json::json!({
-                    "pattern": poison.pattern_name,
-                    "context": poison.context
-                }))
-                .with_fix("Review this instruction and remove it if it was not intentionally added")
-                .with_confidence(Confidence::Medium)
-                .with_line(poison.line);
-                if let Some(agent) = balerx_core::poison::agent_for_path(&poison.location) {
-                    finding = finding.with_agent(agent);
-                }
+        match poison_detector.scan_directory(&current_dir) {
+            Ok(poison_scan) => {
+                for poison in poison_scan.matches {
+                    let rule = if poison.pattern_name == "Data Exfiltration" {
+                        RuleId::ToolPoisonExfiltration
+                    } else {
+                        RuleId::ToolPoisonHiddenInstructions
+                    };
+                    let mut finding = Finding::new(
+                        rule,
+                        match poison.severity {
+                            balerx_core::poison::PoisonSeverity::Critical => {
+                                FindingSeverity::Critical
+                            }
+                            balerx_core::poison::PoisonSeverity::High => FindingSeverity::High,
+                            balerx_core::poison::PoisonSeverity::Medium => FindingSeverity::Medium,
+                        },
+                        format!("Suspicious instruction detected: {}", poison.pattern_name),
+                        "Found potentially malicious pattern in agent configuration file"
+                            .to_string(),
+                    )
+                    .with_resource(config_resource(Path::new(&poison.location)))
+                    .with_evidence(&serde_json::json!({
+                        "pattern": poison.pattern_name,
+                        "context": poison.context
+                    }))
+                    .with_fix(
+                        "Review this instruction and remove it if it was not intentionally added",
+                    )
+                    .with_confidence(Confidence::Medium)
+                    .with_line(poison.line);
+                    if let Some(agent) = balerx_core::poison::agent_for_path(&poison.location) {
+                        finding = finding.with_agent(agent);
+                    }
 
-                result.add_finding(finding);
+                    result.add_finding(finding);
+                }
+                for skip in poison_scan.skipped {
+                    record_skipped_read(&mut result, "", &skip.path, skip.reason);
+                }
             }
+            Err(_) => instruction_warning = true,
         }
     }
+    progress.finish(
+        instruction_warning,
+        &terminal::phase_detail(
+            result.findings.len() - instruction_before,
+            result.summary.skipped - instruction_skipped,
+        ),
+    );
 
     apply_scan_filters(
         &mut result,
@@ -836,6 +892,7 @@ fn run_scan(options: ScanOptions) -> Result<()> {
         write_baseline.as_deref(),
         quiet,
     );
+    relativize_agent_paths(&mut result);
 
     if json_path.is_some() || sarif_path.is_some() || html_path.is_some() {
         if let Some(path) = json_path {
@@ -852,28 +909,15 @@ fn run_scan(options: ScanOptions) -> Result<()> {
             }
         }
 
-        if let Some(path) = html_path {
-            write_html(&result, &path)?;
+        if let Some(path) = &html_path {
+            write_html(&result, path)?;
             if !quiet {
                 println!("HTML report written to: {}", path.display());
             }
         }
     }
 
-    match format {
-        Some(OutputFormat::Json) => {
-            println!("{}", serde_json::to_string_pretty(&result)?);
-        }
-        Some(OutputFormat::Sarif) => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&balerx_core::output::sarif::to_sarif(&result))?
-            );
-        }
-        Some(OutputFormat::Text) => terminal::print_scan_result(&result),
-        None if !quiet => terminal::print_scan_result(&result),
-        None => {}
-    }
+    present_scan(&result, mode, html_path.as_deref())?;
 
     info!("Scan complete");
 
@@ -887,6 +931,253 @@ fn run_scan(options: ScanOptions) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn tracing_filter(quiet: bool, interactive: bool) -> tracing_subscriber::EnvFilter {
+    if quiet {
+        return tracing_subscriber::EnvFilter::new("off");
+    }
+    if interactive && std::env::var_os("RUST_LOG").is_none() {
+        // Keep the live line readable. `RUST_LOG` still wins. A pipe stays at info.
+        return tracing_subscriber::EnvFilter::new("error");
+    }
+    tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"))
+}
+
+fn command_is_interactive(cli: &Cli, no_color: bool) -> bool {
+    let Commands::Scan {
+        format,
+        quiet,
+        plain,
+        details,
+        no_pager,
+        ..
+    } = &cli.command
+    else {
+        return false;
+    };
+    matches!(
+        scan_presentation(*format, *quiet, *plain, *details, *no_pager, no_color),
+        terminal::ScanPresentation::Interactive { .. }
+    )
+}
+
+#[allow(clippy::fn_params_excessive_bools)]
+fn scan_presentation(
+    format: Option<OutputFormat>,
+    quiet: bool,
+    plain: bool,
+    details: bool,
+    no_pager: bool,
+    no_color: bool,
+) -> terminal::ScanPresentation {
+    let term = std::env::var("TERM").ok();
+    let pager = std::env::var("PAGER").ok();
+    terminal::presentation(&terminal::PresentationInput {
+        stdout_is_tty: io::IsTerminal::is_terminal(&io::stdout()),
+        term: term.as_deref(),
+        no_color: no_color || terminal::no_color(),
+        plain,
+        details,
+        no_pager,
+        quiet,
+        format: format.map(requested_format),
+        pager_env: pager.as_deref(),
+    })
+}
+
+fn requested_format(format: OutputFormat) -> terminal::RequestedFormat {
+    match format {
+        OutputFormat::Json => terminal::RequestedFormat::Json,
+        OutputFormat::Sarif => terminal::RequestedFormat::Sarif,
+        OutputFormat::Text => terminal::RequestedFormat::Text,
+    }
+}
+
+fn present_scan(
+    result: &ScanResult,
+    mode: terminal::ScanPresentation,
+    html_path: Option<&Path>,
+) -> Result<()> {
+    match mode {
+        terminal::ScanPresentation::Quiet => {}
+        terminal::ScanPresentation::Json => {
+            println!("{}", serde_json::to_string_pretty(result)?);
+        }
+        terminal::ScanPresentation::Sarif => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&balerx_core::output::sarif::to_sarif(result))?
+            );
+        }
+        terminal::ScanPresentation::Classic { color } => {
+            print!("{}", terminal::render_classic_report(result, color));
+        }
+        terminal::ScanPresentation::Interactive {
+            color,
+            pager,
+            details,
+        } => present_interactive(result, color, pager, details, html_path),
+    }
+    Ok(())
+}
+
+fn present_interactive(
+    result: &ScanResult,
+    color: bool,
+    pager: bool,
+    details: bool,
+    html_path: Option<&Path>,
+) {
+    let mut opened_pager = false;
+    if details {
+        let full = terminal::render_classic_report(result, color);
+        let size = console::Term::stdout().size_checked();
+        let cols = size.map_or(80, |(_, cols)| usize::from(cols));
+        let height = terminal::visual_height(&full, cols);
+        let stdin_tty = io::IsTerminal::is_terminal(&io::stdin());
+        if let Some((rows, _)) = size {
+            let rows = usize::from(rows);
+            if terminal::should_page(height, rows, pager, stdin_tty) {
+                pager::show(&full, rows);
+                opened_pager = true;
+            } else {
+                print!("{full}");
+            }
+        } else {
+            print!("{full}");
+        }
+    }
+    let summary = terminal::render_compact_summary(
+        result,
+        &terminal::SummaryView {
+            color,
+            suggest_details: !details || opened_pager,
+            html_path: html_path.map(|path| path.display().to_string()),
+        },
+    );
+    print!("{summary}");
+}
+
+struct ConfigPhase<'a> {
+    scanner: &'a ConfigScanner,
+    scan_root: Option<&'a Path>,
+}
+
+fn finish_config_phase(
+    progress: &mut progress::Progress,
+    result: &mut ScanResult,
+    phase: &ConfigPhase<'_>,
+    agent_configs: &[(String, PathBuf)],
+    cursor: &mut usize,
+    group: &str,
+    label: &str,
+) {
+    progress.begin(label);
+    let before = result.findings.len();
+    let skipped_before = result.summary.skipped;
+    let mut warning = false;
+    while *cursor < agent_configs.len() && agent_configs[*cursor].0 == group {
+        let path = agent_configs[*cursor].1.clone();
+        if scan_one_config(result, phase, group, &path) {
+            warning = true;
+        }
+        *cursor += 1;
+    }
+    let skipped = result.summary.skipped - skipped_before;
+    progress.finish(
+        warning,
+        &terminal::phase_detail(result.findings.len() - before, skipped),
+    );
+}
+
+fn phase_label(name: &str, path: &Path) -> String {
+    if name == "path" {
+        path.file_name().map_or_else(
+            || name.to_string(),
+            |file| file.to_string_lossy().into_owned(),
+        )
+    } else {
+        name.to_string()
+    }
+}
+
+fn scan_one_config(
+    result: &mut ScanResult,
+    phase: &ConfigPhase<'_>,
+    agent_name: &str,
+    config_path: &Path,
+) -> bool {
+    info!("Scanning config: {:?}", config_path);
+
+    match phase.scanner.scan_config_in(config_path, phase.scan_root) {
+        Ok(scan_result) if scan_result.skip.is_some() => {
+            record_skipped_read(
+                result,
+                agent_name,
+                config_path,
+                scan_result.skip.expect("skip"),
+            );
+            false
+        }
+        Ok(scan_result) => {
+            for secret in scan_result.secrets_found {
+                let mut finding = Finding::new(
+                secret_rule(&secret.location),
+                match secret.severity {
+                    balerx_core::secret::SecretSeverity::Critical => FindingSeverity::Critical,
+                    balerx_core::secret::SecretSeverity::High => FindingSeverity::High,
+                    balerx_core::secret::SecretSeverity::Medium => FindingSeverity::Medium,
+                },
+                format!("Secret found: {}", secret.pattern_name),
+                format!("Found {} in configuration file", secret.pattern_name),
+            )
+            .with_agent(agent_name)
+            .with_resource(config_resource(config_path))
+            .with_evidence(&serde_json::json!({
+                "redacted_value": secret.redacted_value,
+                "location": secret.location
+            }))
+            .with_fix("Move this secret to a secure credential store (OS keychain, environment variable, or vault)");
+                if let Some(line) = secret.line {
+                    finding = finding.with_line(line);
+                }
+
+                result.add_finding(finding);
+            }
+
+            for issue in scan_result.issues {
+                let (severity, rule_id, fix) = map_config_issue(&issue, config_path);
+
+                let mut finding = Finding::new(
+                    rule_id,
+                    severity,
+                    issue.description.clone(),
+                    mcp_issue_description(&issue, config_path),
+                )
+                .with_agent(agent_name)
+                .with_resource(config_resource(config_path))
+                .with_evidence(&serde_json::json!({
+                    "server_name": issue.server_name,
+                    "resource": issue.resource
+                }))
+                .with_fix(fix)
+                .with_confidence(Confidence::High);
+                if let Some(line) = issue.line {
+                    finding = finding.with_line(line);
+                }
+
+                result.add_finding(finding);
+            }
+            false
+        }
+        Err(_) => {
+            tracing::warn!("Could not read config {}", config_path.display());
+            record_unreadable_config(result, agent_name, config_path);
+            true
+        }
+    }
 }
 
 fn exit_code(result: &ScanResult, fail_on: Option<FailOn>, fail_on_unreadable: bool) -> i32 {
@@ -924,10 +1215,69 @@ fn record_unreadable_config(result: &mut ScanResult, agent_name: &str, config_pa
 }
 
 fn config_resource(path: &Path) -> String {
-    path.canonicalize()
-        .unwrap_or_else(|_| path.to_path_buf())
-        .to_string_lossy()
-        .into_owned()
+    let shown = if path
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+    {
+        path.to_path_buf()
+    } else {
+        path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+    };
+    portable_display(&shown)
+}
+
+fn portable_display(path: &Path) -> String {
+    let cwd = std::env::current_dir().ok();
+    balerx_core::lockfile::portable_uri(
+        &path.to_string_lossy(),
+        cwd.as_deref(),
+        balerx_core::agent::home_dir().as_deref(),
+    )
+}
+
+fn relativize_agent_paths(result: &mut ScanResult) {
+    for agent in &mut result.agents {
+        for path in &mut agent.config_paths {
+            *path = PathBuf::from(portable_display(path));
+        }
+    }
+}
+
+fn record_skipped_read(
+    result: &mut ScanResult,
+    agent_name: &str,
+    config_path: &Path,
+    reason: balerx_core::read_limit::ReadSkip,
+) {
+    let (title, description, fix) = match reason {
+        balerx_core::read_limit::ReadSkip::TooLarge => (
+            "Configuration file is larger than 1 MiB",
+            "The scanner skipped this file because it is larger than 1 MiB.",
+            "Split or remove the file, then run balerx scan again.",
+        ),
+        balerx_core::read_limit::ReadSkip::SymlinkEscapes => (
+            "Configuration file is a symlink outside the scan root",
+            "The scanner skipped this path because a directory between the scan root and the file is a symlink, or the file target leaves the scan root.",
+            "Replace the symlink with a file inside the scan root, then run balerx scan again.",
+        ),
+    };
+    let mut finding = Finding::new(
+        RuleId::ConfigUnreadable,
+        FindingSeverity::Info,
+        title,
+        description,
+    )
+    .with_resource(portable_display(config_path))
+    .with_fix(fix);
+    let agent = if agent_name.is_empty() {
+        balerx_core::poison::agent_for_path(&config_path.to_string_lossy()).unwrap_or("")
+    } else {
+        agent_name
+    };
+    if !agent.is_empty() {
+        finding = finding.with_agent(agent);
+    }
+    result.add_finding(finding);
 }
 
 fn severity_rank(severity: FindingSeverity) -> u8 {
@@ -1396,7 +1746,7 @@ fn apply_canary_override(
     }
     let _ = ActivityLog::default_log().append(
         ActivityEvent::new("canary_access", &outcome.event.agent, "denied")
-            .with_resource(resource)
+            .with_resource(activity_resource(&resource))
             .with_decision("deny")
             .with_metadata(guard_activity_metadata(
                 input,
@@ -1415,12 +1765,15 @@ fn record_hook_activity(
     input: &serde_json::Value,
     elapsed: u64,
 ) {
-    let resource = outcome
-        .event
-        .resource
-        .clone()
-        .or(outcome.event.command.clone())
-        .unwrap_or_default();
+    let resource = activity_resource(
+        outcome
+            .event
+            .resource
+            .clone()
+            .or(outcome.event.command.clone())
+            .as_deref()
+            .unwrap_or_default(),
+    );
     let post = event_type == "post_tool_use";
     let fail_open_allow = !post && is_fail_open_allow(&outcome.decision);
     if fail_open_allow {
@@ -1429,7 +1782,7 @@ fn record_hook_activity(
     let mut extra = serde_json::json!({
         "phase": event_type,
         "elapsed_ms": elapsed,
-        "reason": outcome.decision.reason,
+        "reason": activity_resource(&outcome.decision.reason),
         "fail_open": fail_open_allow
     });
     if !post {
@@ -1499,6 +1852,7 @@ fn run_log(command: LogCommands) -> Result<()> {
                 println!("│  Agent: {}", event.agent);
                 println!("│  Action: {}", event.action);
                 if let Some(resource) = &event.resource {
+                    let resource = activity_resource(resource);
                     println!("│  Resource: {resource}");
                 }
                 if let Some(decision) = &event.decision {
@@ -1665,8 +2019,18 @@ fn require_secure_api_url(api_url: &str, allow_insecure: bool) -> Result<()> {
     );
 }
 
-fn ingest_agent() -> ureq::Agent {
+fn plain_http_exception(api_url: &str, allow_insecure: bool) -> bool {
+    let Ok(uri) = api_url.parse::<ureq::http::Uri>() else {
+        return false;
+    };
+    uri.scheme_str().unwrap_or("").eq_ignore_ascii_case("http")
+        && (allow_insecure || is_loopback_host(uri.host().unwrap_or("")))
+}
+
+fn ingest_agent(request_url: &str, allow_insecure: bool) -> ureq::Agent {
     ureq::Agent::config_builder()
+        .https_only(!plain_http_exception(request_url, allow_insecure))
+        .max_redirects(0)
         .timeout_global(Some(INGEST_GLOBAL_TIMEOUT))
         .timeout_connect(Some(INGEST_CONNECT_TIMEOUT))
         .timeout_recv_response(Some(INGEST_READ_TIMEOUT))
@@ -1674,6 +2038,112 @@ fn ingest_agent() -> ureq::Agent {
         .http_status_as_error(false)
         .build()
         .into()
+}
+
+const MAX_INGEST_REDIRECTS: u32 = 5;
+
+/// Follow a redirect only when the next URL is still an allowed API target.
+/// A loopback `http://` request must not be sent on to a public plain-HTTP host.
+fn resolve_redirect(current: &str, location: &str, allow_insecure: bool) -> Result<String> {
+    let location = location.trim();
+    if location.is_empty() || location.contains(['\n', '\r']) {
+        anyhow::bail!("Refusing an empty or broken redirect.");
+    }
+    let next = if starts_with_ignore_ascii_case(location, "https://")
+        || starts_with_ignore_ascii_case(location, "http://")
+    {
+        location.to_string()
+    } else {
+        let base: ureq::http::Uri = current.parse().map_err(|_| {
+            anyhow::anyhow!("Could not parse --api-url. Use an https:// URL from Settings.")
+        })?;
+        let scheme = base.scheme_str().unwrap_or("");
+        let authority = base
+            .authority()
+            .map_or("", ureq::http::uri::Authority::as_str);
+        if authority.is_empty() || scheme.is_empty() {
+            anyhow::bail!("Could not parse --api-url. Use an https:// URL from Settings.");
+        }
+        if let Some(rest) = location.strip_prefix("//") {
+            format!("{scheme}://{rest}")
+        } else if let Some(path) = location.strip_prefix('/') {
+            format!("{scheme}://{authority}/{path}")
+        } else {
+            let path = base.path();
+            let dir = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+            format!("{scheme}://{authority}{dir}/{location}")
+        }
+    };
+    require_secure_api_url(&next, allow_insecure)?;
+    Ok(next)
+}
+
+fn starts_with_ignore_ascii_case(value: &str, prefix: &str) -> bool {
+    value.len() >= prefix.len() && value[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+fn call_ingest(
+    url: &str,
+    api_key: &str,
+    payload: Option<&serde_json::Value>,
+    allow_insecure: bool,
+) -> Result<ureq::http::Response<ureq::Body>> {
+    let mut current = url.to_string();
+    let mut body = payload.cloned();
+    for _ in 0..=MAX_INGEST_REDIRECTS {
+        let agent = ingest_agent(&current, allow_insecure);
+        let authorization = format!("Bearer {api_key}");
+        let result = if let Some(payload) = &body {
+            agent
+                .post(&current)
+                .header("Authorization", &authorization)
+                .send_json(payload)
+        } else {
+            agent
+                .get(&current)
+                .header("Authorization", &authorization)
+                .call()
+        };
+        let mut response = result.map_err(|error| anyhow::anyhow!("Request failed: {error}"))?;
+        let status = response.status().as_u16();
+        if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+            return Ok(response);
+        }
+        let location = response
+            .headers()
+            .get(ureq::http::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let _ = read_capped_text(&mut response);
+        let next = resolve_redirect(&current, &location, allow_insecure)?;
+        if matches!(status, 301..=303) {
+            body = None;
+        }
+        current = next;
+    }
+    anyhow::bail!("Too many redirects.")
+}
+
+const RESPONSE_BODY_LIMIT: u64 = 1024 * 1024;
+
+fn read_capped_text(response: &mut ureq::http::Response<ureq::Body>) -> Result<String> {
+    let mut body = String::new();
+    response
+        .body_mut()
+        .as_reader()
+        .take(RESPONSE_BODY_LIMIT + 1)
+        .read_to_string(&mut body)
+        .context("Failed to read response body")?;
+    if u64::try_from(body.len()).unwrap_or(u64::MAX) > RESPONSE_BODY_LIMIT {
+        anyhow::bail!("Response body is larger than 1 MiB");
+    }
+    Ok(body)
+}
+
+fn activity_resource(value: &str) -> String {
+    let redacted = balerx_core::redaction::redact_uploaded_text(value);
+    balerx_core::lockfile::home_relative(Path::new(&redacted))
 }
 
 fn resolve_api_key(api_key: Option<String>) -> Result<String> {
@@ -1924,7 +2394,37 @@ fn glob_excludes(pattern: &str, path: &str) -> bool {
 }
 
 fn path_has_prefix(path: &str, prefix: &str) -> bool {
-    !prefix.is_empty() && (path == prefix || path.starts_with(&format!("{prefix}/")))
+    let path = normalize_compare_path(path);
+    let prefix = normalize_compare_path(prefix);
+    if prefix.is_empty() {
+        return false;
+    }
+    if cfg!(windows) {
+        path.eq_ignore_ascii_case(&prefix)
+            || path
+                .to_ascii_lowercase()
+                .starts_with(&format!("{}/", prefix.to_ascii_lowercase()))
+    } else {
+        path == prefix || path.starts_with(&format!("{prefix}/"))
+    }
+}
+
+/// `canonicalize` on Windows keeps the `\\?\` prefix and the original drive
+/// letter case. Compare both sides after the same cleanup.
+fn normalize_compare_path(value: &str) -> String {
+    let slashed = value.replace('\\', "/");
+    let stripped = slashed.strip_prefix("//?/").unwrap_or(&slashed);
+    let text = if let Some(rest) = stripped.strip_prefix("UNC/") {
+        format!("//{rest}")
+    } else {
+        stripped.to_string()
+    };
+    let text = text.trim_end_matches('/').to_string();
+    let mut chars: Vec<char> = text.chars().collect();
+    if chars.len() >= 2 && chars[1] == ':' {
+        chars[0] = chars[0].to_ascii_lowercase();
+    }
+    chars.into_iter().collect()
 }
 
 fn run_doctor() -> Result<()> {
@@ -2155,16 +2655,11 @@ fn run_policy_pull(
 ) -> Result<()> {
     let (api_url, api_key) = require_remote_credentials(api_url, api_key, allow_insecure)?;
     let base = api_url.trim_end_matches('/');
-    let mut response = ingest_agent()
-        .get(&format!("{base}/v1/ingest/policy"))
-        .header("Authorization", format!("Bearer {api_key}"))
-        .call()
+    let policy_url = format!("{base}/v1/ingest/policy");
+    let mut response = call_ingest(&policy_url, &api_key, None, allow_insecure)
         .map_err(|error| anyhow::anyhow!("Policy pull failed: {error}"))?;
     finish_ingest_response("Policy pull", &mut response)?;
-    let yaml = response
-        .body_mut()
-        .read_to_string()
-        .context("Failed to read organization policy")?;
+    let yaml = read_capped_text(&mut response).context("Failed to read organization policy")?;
     let path = match output {
         Some(path) => path,
         None => default_policy_path()?,
@@ -2220,7 +2715,10 @@ fn guard_activity_metadata(
             .and_then(|path| path.into_os_string().into_string().ok())
     });
     if let Some(cwd) = cwd {
-        context.insert("cwd".to_string(), serde_json::Value::String(cwd));
+        context.insert(
+            "cwd".to_string(),
+            serde_json::Value::String(activity_resource(&cwd)),
+        );
     }
     if let Some(object) = extra.as_object() {
         for (key, value) in object {
@@ -2307,6 +2805,7 @@ fn run_upload(
             &format!("{base}/v1/ingest/scans"),
             &api_key,
             &redacted_payload,
+            allow_insecure,
         )?;
         if let Some(path) = &scan {
             println!("Uploaded scan {}", path.display());
@@ -2320,7 +2819,7 @@ fn run_upload(
         let chunks = chunk_activity_events(&events)?;
         let url = format!("{base}/v1/ingest/activity");
         for chunk in &chunks {
-            post_json(&url, &api_key, chunk)?;
+            post_json(&url, &api_key, chunk, allow_insecure)?;
         }
         println!(
             "Uploaded {} activity events from {} in {} request{}",
@@ -2381,8 +2880,21 @@ fn metadata_activity_events(contents: &str) -> Result<Vec<serde_json::Value>> {
         let mut event: serde_json::Value = serde_json::from_str(line)?;
         if let Some(object) = event.as_object_mut() {
             object.remove("tool_args");
+            if let Some(text) = object.get("resource").and_then(serde_json::Value::as_str) {
+                let shown = activity_resource(text);
+                object.insert("resource".to_string(), serde_json::Value::String(shown));
+            }
+            if let Some(metadata) = object
+                .get_mut("metadata")
+                .and_then(|value| value.as_object_mut())
+            {
+                if let Some(cwd) = metadata.get("cwd").and_then(serde_json::Value::as_str) {
+                    let shown = activity_resource(cwd);
+                    metadata.insert("cwd".to_string(), serde_json::Value::String(shown));
+                }
+            }
         }
-        events.push(event);
+        events.push(balerx_core::redaction::redact_evidence_value(&event));
     }
     Ok(events)
 }
@@ -2427,15 +2939,17 @@ fn finish_ingest_response(
     if (200..300).contains(&status) {
         return Ok(());
     }
-    let body = response.body_mut().read_to_string().unwrap_or_default();
+    let body = read_capped_text(response).unwrap_or_default();
     Err(ingest_http_failure(action, status, &body))
 }
 
-fn post_json(url: &str, api_key: &str, payload: &serde_json::Value) -> Result<()> {
-    let mut response = ingest_agent()
-        .post(url)
-        .header("Authorization", format!("Bearer {api_key}"))
-        .send_json(payload)
+fn post_json(
+    url: &str,
+    api_key: &str,
+    payload: &serde_json::Value,
+    allow_insecure: bool,
+) -> Result<()> {
+    let mut response = call_ingest(url, api_key, Some(payload), allow_insecure)
         .map_err(|error| anyhow::anyhow!("Upload failed: {error}"))?;
     finish_ingest_response("Upload", &mut response)
 }
@@ -2443,10 +2957,11 @@ fn post_json(url: &str, api_key: &str, payload: &serde_json::Value) -> Result<()
 #[cfg(test)]
 mod upload_tests {
     use super::{
-        chunk_activity_events, guard_activity_metadata, guard_hooks_installed, ingest_http_failure,
-        install_policy_yaml, is_loopback_host, metadata_activity_events, require_secure_api_url,
-        ACTIVITY_CHUNK_MAX_EVENTS, INGEST_BODY_LIMIT_BYTES, INGEST_CONNECT_TIMEOUT,
-        INGEST_GLOBAL_TIMEOUT, INGEST_READ_TIMEOUT,
+        activity_resource, call_ingest, chunk_activity_events, guard_activity_metadata,
+        guard_hooks_installed, ingest_http_failure, install_policy_yaml, is_loopback_host,
+        metadata_activity_events, path_has_prefix, plain_http_exception, require_secure_api_url,
+        resolve_redirect, ACTIVITY_CHUNK_MAX_EVENTS, INGEST_BODY_LIMIT_BYTES,
+        INGEST_CONNECT_TIMEOUT, INGEST_GLOBAL_TIMEOUT, INGEST_READ_TIMEOUT,
     };
     use std::fs;
     use std::time::Duration;
@@ -2462,7 +2977,9 @@ mod upload_tests {
             &input,
             &serde_json::json!({ "matched_rule": "deny_env_files" }),
         );
-        assert_eq!(metadata["cwd"], "/Users/demo/acme");
+        let expected_cwd =
+            balerx_core::lockfile::home_relative(std::path::Path::new("/Users/demo/acme"));
+        assert_eq!(metadata["cwd"], expected_cwd);
         assert_eq!(metadata["user"], "demo");
         assert_eq!(metadata["os"], std::env::consts::OS);
         assert_eq!(metadata["matched_rule"], "deny_env_files");
@@ -2510,6 +3027,124 @@ mod upload_tests {
         assert!(events[0].get("tool_args").is_none());
         assert_eq!(events[0]["action"], "read");
         assert_eq!(events[1]["decision"], "allow");
+    }
+
+    #[test]
+    fn activity_upload_redacts_urls_assignments_and_home_paths() {
+        let marker = "fake-password-1234";
+        let home = balerx_core::agent::home_dir().expect("home");
+        let file = home.join("notes.txt");
+        let url = format!("postgres://app:{marker}@db.example/app");
+        let line = serde_json::json!({
+            "resource": url,
+            "tool_args": {"command": format!("TOKEN={marker}")},
+            "metadata": {"cwd": file.to_string_lossy()}
+        });
+        let events = metadata_activity_events(&line.to_string()).expect("events");
+        let encoded = events[0].to_string();
+        assert!(events[0].get("tool_args").is_none());
+        assert!(!encoded.contains(marker), "{encoded}");
+        assert!(encoded.contains("postgres://db.example/app"), "{encoded}");
+        let cwd = events[0]["metadata"]["cwd"].as_str().expect("cwd");
+        assert!(cwd.starts_with("~/"), "{cwd}");
+        assert!(!cwd.contains(&home.to_string_lossy().to_string()));
+    }
+
+    #[test]
+    fn activity_resource_redacts_a_shell_assignment() {
+        let shown = activity_resource("bash -c TOKEN=fake-password-1234");
+        assert!(!shown.contains("fake-password-1234"), "{shown}");
+        assert!(shown.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn plain_http_is_only_for_loopback_or_the_insecure_flag() {
+        assert!(!plain_http_exception("https://example.test/v1", false));
+        assert!(!plain_http_exception("http://example.test/v1", false));
+        assert!(plain_http_exception("http://example.test/v1", true));
+        assert!(plain_http_exception("http://127.0.0.1:9/v1", false));
+        assert!(plain_http_exception("http://localhost/v1", false));
+    }
+
+    #[test]
+    fn loopback_redirect_to_non_loopback_http_is_refused() {
+        let error = resolve_redirect(
+            "http://127.0.0.1:9/v1/ingest/policy",
+            "http://example.test/v1/ingest/policy",
+            false,
+        )
+        .expect_err("public http");
+        assert!(error.to_string().contains("Refusing plain HTTP"), "{error}");
+        let https = resolve_redirect("http://127.0.0.1:9/v1", "https://balerxgate.com/v1", false)
+            .expect("https redirect");
+        assert_eq!(https, "https://balerxgate.com/v1");
+        let stay = resolve_redirect("http://127.0.0.1:9/v1", "http://localhost:9/v1/next", false)
+            .expect("loopback redirect");
+        assert!(stay.starts_with("http://localhost:9/"), "{stay}");
+    }
+
+    #[test]
+    fn ingest_stops_before_following_a_public_http_redirect() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.set_nonblocking(false).expect("blocking");
+        let port = listener.local_addr().expect("addr").port();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept");
+            let mut buf = [0_u8; 1024];
+            let _ = socket.read(&mut buf);
+            let body = b"HTTP/1.1 302 Found\r\nLocation: http://example.test/v1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            socket.write_all(body).expect("write");
+        });
+        let url = format!("http://127.0.0.1:{port}/v1/ingest/policy");
+        let error = call_ingest(&url, "test-key", None, false).expect_err("redirect");
+        assert!(error.to_string().contains("Refusing plain HTTP"), "{error}");
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn exclude_match_strips_the_windows_verbatim_prefix() {
+        assert!(path_has_prefix(
+            r"C:\proj\.cursor\mcp.json",
+            r"\\?\C:\proj\.cursor"
+        ));
+        assert!(path_has_prefix(
+            r"\\?\C:\proj\.cursor\mcp.json",
+            r"c:\proj\.cursor"
+        ));
+        assert!(!path_has_prefix(
+            r"C:\proj\other\mcp.json",
+            r"\\?\C:\proj\.cursor"
+        ));
+    }
+
+    #[test]
+    fn oversized_policy_is_rejected_before_it_is_written() {
+        let path = std::env::temp_dir().join(format!("balerx-policy-huge-{}", std::process::id()));
+        let yaml = format!("version: {}\n", "x".repeat(1024 * 1024));
+        let error = install_policy_yaml(&yaml, &path).expect_err("size");
+        assert!(error.to_string().contains("1 MiB"), "{error}");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn config_resource_under_home_drops_the_account_name() {
+        let home = balerx_core::agent::home_dir().expect("home");
+        let path = home.join(format!("balerx-scan-resource-{}.json", std::process::id()));
+        fs::write(&path, "{}\n").expect("write");
+        let shown = super::config_resource(&path);
+        assert!(
+            shown.starts_with("~/") || shown.starts_with(".cursor"),
+            "{shown}"
+        );
+        assert!(
+            !shown.contains(&home.to_string_lossy().to_string()),
+            "{shown}"
+        );
+        fs::remove_file(&path).ok();
     }
 
     #[test]

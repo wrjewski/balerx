@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-17
+
+- Installers reject symlink, hardlink, and device archive entries, extract into a fresh temp directory, and require the installed `balerx` binary to be a regular file in that directory.
+- `BALERX_VERSION` is accepted only as a full `X.Y.Z` or `vX.Y.Z` string. A newline or an extra path segment is rejected.
+- Cosign checks `SHA256SUMS` against the exact release tag (`refs/tags/vX.Y.Z`). When cosign is missing, `gh attestation verify` uses the wrjewski/balerx release workflow, that tag as `--source-ref`, and the same certificate identity.
+- Config reads refuse a symlink between the scan root and the file. Unix opens use `O_NOFOLLOW`.
+- Redaction covers spaced assignments such as `NAME = value`.
+- A loopback HTTP request that redirects to a non-loopback plain-HTTP URL is refused before the next request.
+- `install.ps1` is BOM-free ASCII. Banner glyphs are expanded when the script prints them.
+- Policy and config YAML use pinned `serde-saphyr` 3.1.0. `serde_yaml` and `unsafe-libyaml` are removed.
+- `balerx scan` on a terminal prints live progress (one line per agent or phase) and a one-screen summary. `--details` shows the full report in a pager when it is taller than the screen. `--no-pager` prints it inline. `--plain`, a pipe, `TERM=dumb`, `--format json` / `sarif` / `text`, `--quiet`, exit codes, and `--fail-on` stay as they were.
+- Windows install docs and `balerx self-update` save `install.ps1` under `$env:TEMP` with a new file name each run, and run that file only when the download succeeds, so an elevated PowerShell in `C:\Windows\System32` can install. `irm -UseBasicParsing https://balerxgate.com/install.ps1 | iex` is the one-line install and the command the website copies before `balerx setup`. macOS and Linux save `install.sh` with `mktemp`.
+
 ## [0.2.0] - 2026-12-6
 
 - Speed up Guard command analysis for long `git add` path lists (one-pass char/byte maps; skip pipe-only argv walks when nothing is piped) so `analyze_latency_stays_linear` stays under budget (#283).
