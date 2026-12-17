@@ -1,20 +1,17 @@
 //! The public install script must extract with both GNU tar and bsdtar, and
 //! must reject an archive that hides a symlink or a write-through member.
 
+mod common;
+
 #[cfg(unix)]
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 
 fn install_script() -> PathBuf {
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let private = manifest.join("../../../scripts/oss-public/install.sh");
-    let public = manifest.join("../../../install.sh");
-    if private.is_file() {
-        private
-    } else {
-        public
-    }
+    let script = common::public_surface_root().join("install.sh");
+    assert!(script.is_file(), "public install.sh is missing");
+    script
 }
 
 #[cfg(unix)]

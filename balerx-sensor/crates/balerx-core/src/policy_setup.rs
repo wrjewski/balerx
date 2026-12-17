@@ -9,8 +9,7 @@ use anyhow::{Context, Result};
 /// Wall-clock budget written by a new `--preset strict` or `--preset balanced`
 /// policy. A timeout asks. Existing files are not rewritten.
 ///
-/// Sized above measured hook p99 on a busy host. See
-/// `docs/engineering/guard-enforcement.md`.
+/// Sized above measured hook p99 on a busy host.
 pub const STRICT_TIMEOUT_MS: u64 = 250;
 
 /// Same budget as [`STRICT_TIMEOUT_MS`]. Balanced writes this so a normal
@@ -587,8 +586,8 @@ pub fn shipped_command_pattern(rule_id: &str) -> Option<&'static str> {
         "deny_curl_pipe_sh" => Some(
             r"(?i)\b(?:curl|wget|iwr|invoke-webrequest)\b[^|\n]*(?:\|\s*[^|\n]*)*\|\s*(?:(?:sudo|env|command|timeout|nice|nohup|xargs|builtin)\s+(?:-\S+\s+)*)*(?:/(?:usr/)?bin/)?(?:sh|bash|zsh|dash|ksh|pwsh|powershell|python3?)\b",
         ),
-        // Keep equal to DEFAULT_ORG_POLICY_YAML ask_force_push in
-        // packages/backend-common/src/org-policy.ts.
+        // Keep equal to the hosted organization default ask_force_push pattern
+        // so argv classification still applies when that pattern is unchanged.
         "ask_force_push" => Some(
             r"(?i)(?:^|&&|\|\||[;&|])\s*(?:sudo\s+)?git\b[^\n]*\bpush\b[^\n]*(?:--force(?:[\s=]|$)|\s-[a-zA-Z]*f[a-zA-Z]*\b|\s\+)",
         ),

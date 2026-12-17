@@ -295,24 +295,12 @@ fn quiet_sarif_fail_on_still_exits_nonzero_and_writes_sarif() {
 
 #[test]
 fn github_action_scan_passes_quiet() {
-    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let action_path = [
-        crate_dir.join("../../../scripts/oss-public/.github/actions/scan/action.yml"),
-        crate_dir.join("../../../.github/actions/scan/action.yml"),
-    ]
-    .into_iter()
-    .find(|path| path.is_file())
-    .unwrap_or_else(|| {
-        panic!(
-            "scan action.yml missing from {} and {}",
-            crate_dir
-                .join("../../../scripts/oss-public/.github/actions/scan/action.yml")
-                .display(),
-            crate_dir
-                .join("../../../.github/actions/scan/action.yml")
-                .display()
-        )
-    });
+    let action_path = common::public_surface_root().join(".github/actions/scan/action.yml");
+    assert!(
+        action_path.is_file(),
+        "scan action.yml missing from {}",
+        action_path.display()
+    );
     let action = fs::read_to_string(&action_path).expect("scan action.yml");
     assert!(
         action.contains(

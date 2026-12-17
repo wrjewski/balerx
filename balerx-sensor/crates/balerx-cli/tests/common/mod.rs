@@ -33,6 +33,7 @@ pub fn fixture_dir(label: &str) -> PathBuf {
     dir
 }
 
+#[allow(dead_code)]
 pub fn isolate_agent_discovery(command: &mut Command, home: &Path) {
     let appdata = home.join("AppData").join("Roaming");
     let local_appdata = home.join("AppData").join("Local");
@@ -92,4 +93,121 @@ fn set_windows_home_drive(command: &mut Command, home: &Path) {
         rest.to_string()
     };
     command.env("HOMEDRIVE", drive).env("HOMEPATH", path);
+}
+
+fn skip_walk_dir(name: &str) -> bool {
+    matches!(
+        name,
+        "node_modules" | "target" | "dist" | ".git" | ".turbo" | ".next" | "coverage" | ".cursor"
+    )
+}
+
+fn walk_files(root: &Path, mut visit: impl FnMut(&Path)) {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if skip_walk_dir(&name) {
+                    continue;
+                }
+                stack.push(path);
+                continue;
+            }
+            visit(&path);
+        }
+    }
+}
+
+fn find_files_ending_with(root: &Path, suffix: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    walk_files(root, |path| {
+        if path.ends_with(suffix) {
+            found.push(path.to_path_buf());
+        }
+    });
+    found.sort();
+    found
+}
+
+/// Checkout root for this crate: the private repository, or the exported tree.
+#[allow(dead_code)]
+pub fn scanner_repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..")
+}
+
+/// Directory that holds the public installers and the scan action.
+///
+/// In the exported tree those files sit at the root. In this private
+/// repository they sit in the overlay directory the export copies from.
+/// The lookup uses the files themselves, so the test source does not name
+/// that overlay directory.
+#[allow(dead_code)]
+pub fn public_surface_root() -> PathBuf {
+    let root = scanner_repo_root();
+    let action = Path::new(".github/actions/scan/action.yml");
+    if root.join(action).is_file() {
+        return root;
+    }
+    let found = find_files_ending_with(&root, action);
+    assert!(
+        found.len() == 1,
+        "expected one scan action under {}, found {}",
+        root.display(),
+        found.len()
+    );
+    found[0]
+        .ancestors()
+        .nth(4)
+        .expect("scan action directory")
+        .to_path_buf()
+}
+
+/// Hosted docs directory when this checkout has one. The exported tree does not.
+#[allow(dead_code)]
+pub fn hosted_content_docs(root: &Path) -> Option<PathBuf> {
+    let mut found = None;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if skip_walk_dir(&name) {
+                continue;
+            }
+            if name == "docs" && dir.file_name().and_then(|value| value.to_str()) == Some("content")
+            {
+                found = Some(path);
+                continue;
+            }
+            stack.push(path);
+        }
+    }
+    found
+}
+
+#[allow(dead_code)]
+pub fn find_named_files(root: &Path, file_name: &str) -> Vec<PathBuf> {
+    find_files_ending_with(root, Path::new(file_name))
 }
