@@ -7,7 +7,7 @@
   "scripts": {
     "generate": "node scripts/generate-types.mjs && prettier --write src/generated/security-event-v1.ts",
     "build": "pnpm generate && tsc --project tsconfig.json",
-    "test": "pnpm build && node --test test/*.test.mjs",
+    "test": "tsc --project tsconfig.json && node --test test/*.test.mjs",
     "lint": "eslint .",
     "typecheck": "tsc --project tsconfig.json --noEmit",
     "clean": "rimraf dist coverage .turbo"
@@ -17,6 +17,7 @@
     "ajv-formats": "3.0.1"
   },
   "devDependencies": {
-    "json-schema-to-typescript": "16.0.0"
+    "json-schema-to-typescript": "16.0.0",
+    "typescript": "6.0.3"
   }
 }

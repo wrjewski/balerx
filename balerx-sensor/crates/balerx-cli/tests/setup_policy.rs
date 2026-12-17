@@ -1,5 +1,6 @@
 mod common;
 
+use balerx_core::policy::{Policy, PolicyAction, PolicyRule};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -18,10 +19,10 @@ fn temp_dir(label: &str) -> PathBuf {
 }
 
 fn run(home: &Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_balerx"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_balerx"));
+    common::isolate_agent_discovery(&mut command, home);
+    command
         .args(args)
-        .env("HOME", home)
-        .env("USERPROFILE", home)
         .env_remove("BALERX_POLICY")
         .current_dir(home)
         .output()
@@ -44,30 +45,21 @@ fn non_tty_setup_writes_balanced_without_prompting() {
     );
     assert!(stdout.contains("No terminal attached. Wrote the balanced policy."));
     let text = fs::read_to_string(policy_file(&home)).expect("policy");
-    let policy: serde_yaml::Value = serde_yaml::from_str(&text).expect("yaml");
-    assert_eq!(policy["global"]["fail_open"].as_bool(), Some(true));
-    assert_eq!(policy["global"]["timeout_ms"].as_i64(), Some(250));
-    let rules = policy["rules"].as_sequence().expect("rules");
-    assert!(rules
-        .iter()
-        .all(|rule| rule["enabled"].as_bool() == Some(true)));
+    let policy = Policy::from_yaml_str(&text).expect("yaml");
+    assert!(policy.global.fail_open);
+    assert_eq!(policy.global.timeout_ms, 250);
+    assert!(policy.rules.iter().all(|rule| rule.enabled));
+    assert_eq!(rule(&policy, "deny_env_files").action, PolicyAction::Deny);
+    assert_eq!(rule(&policy, "guard_rm_rf").action, PolicyAction::Ask);
     assert_eq!(
-        rule(&policy, "deny_env_files")["action"].as_str(),
-        Some("deny")
-    );
-    assert_eq!(rule(&policy, "guard_rm_rf")["action"].as_str(), Some("ask"));
-    assert_eq!(
-        rule(&policy, "guard_download_pipe")["action"].as_str(),
-        Some("ask")
+        rule(&policy, "guard_download_pipe").action,
+        PolicyAction::Ask
     );
     assert_eq!(
-        rule(&policy, "guard_package_install")["action"].as_str(),
-        Some("ask")
+        rule(&policy, "guard_package_install").action,
+        PolicyAction::Ask
     );
-    assert_eq!(
-        rule(&policy, "guard_mcp_server")["action"].as_str(),
-        Some("ask")
-    );
+    assert_eq!(rule(&policy, "guard_mcp_server").action, PolicyAction::Ask);
     assert!(text.contains("**/.aws/credentials"));
     let _ = fs::remove_dir_all(home);
 }
@@ -87,34 +79,29 @@ fn presets_write_distinct_yaml_and_policy_init_matches_setup() {
             String::from_utf8_lossy(&output.stderr)
         );
         let text = fs::read_to_string(policy_file(&home)).expect("policy");
-        let policy: serde_yaml::Value = serde_yaml::from_str(&text).expect("yaml");
+        let policy = Policy::from_yaml_str(&text).expect("yaml");
         if preset == "strict" {
-            assert_eq!(policy["global"]["fail_open"].as_bool(), Some(false));
-            assert_eq!(policy["global"]["timeout_ms"].as_i64(), Some(250));
+            assert!(!policy.global.fail_open);
+            assert_eq!(policy.global.timeout_ms, 250);
         } else if preset == "balanced" {
-            assert_eq!(policy["global"]["fail_open"].as_bool(), Some(true));
-            assert_eq!(policy["global"]["timeout_ms"].as_i64(), Some(250));
+            assert!(policy.global.fail_open);
+            assert_eq!(policy.global.timeout_ms, 250);
         } else {
-            assert_eq!(policy["global"]["fail_open"].as_bool(), Some(true));
-            assert_eq!(policy["global"]["timeout_ms"].as_i64(), Some(50));
+            assert!(policy.global.fail_open);
+            assert_eq!(policy.global.timeout_ms, 50);
         }
+        assert_eq!(rule(&policy, "deny_ssh_keys").enabled, secret_on);
         assert_eq!(
-            rule(&policy, "deny_ssh_keys")["enabled"].as_bool(),
-            Some(secret_on)
-        );
-        assert_eq!(
-            rule(&policy, "guard_force_push")["action"].as_str(),
-            Some(shell_action)
+            rule(&policy, "guard_force_push").action,
+            if shell_action == "ask" {
+                PolicyAction::Ask
+            } else {
+                PolicyAction::Deny
+            }
         );
         let shell_on = preset != "minimal";
-        assert_eq!(
-            rule(&policy, "guard_force_push")["enabled"].as_bool(),
-            Some(shell_on)
-        );
-        assert_eq!(
-            rule(&policy, "guard_mcp_server")["enabled"].as_bool(),
-            Some(shell_on)
-        );
+        assert_eq!(rule(&policy, "guard_force_push").enabled, shell_on);
+        assert_eq!(rule(&policy, "guard_mcp_server").enabled, shell_on);
     }
     fs::remove_file(policy_file(&home)).expect("remove");
     let output = run(&home, &["policy", "init", "--preset", "minimal"]);
@@ -124,11 +111,8 @@ fn presets_write_distinct_yaml_and_policy_init_matches_setup() {
         String::from_utf8_lossy(&output.stderr)
     );
     let text = fs::read_to_string(policy_file(&home)).expect("policy");
-    let policy: serde_yaml::Value = serde_yaml::from_str(&text).expect("yaml");
-    assert_eq!(
-        rule(&policy, "guard_package_install")["enabled"].as_bool(),
-        Some(false)
-    );
+    let policy = Policy::from_yaml_str(&text).expect("yaml");
+    assert!(!rule(&policy, "guard_package_install").enabled);
     let _ = fs::remove_dir_all(home);
 }
 
@@ -187,10 +171,10 @@ fn setup_does_not_install_hooks_and_scan_mentions_a_missing_policy() {
     let work = temp_dir("work");
     fs::create_dir_all(home.join(".claude")).expect("claude");
     fs::write(home.join(".claude/settings.json"), "{\"theme\":\"dark\"}\n").expect("settings");
-    let setup = Command::new(env!("CARGO_BIN_EXE_balerx"))
+    let mut setup_command = Command::new(env!("CARGO_BIN_EXE_balerx"));
+    common::isolate_agent_discovery(&mut setup_command, &home);
+    let setup = setup_command
         .args(["setup", "--yes"])
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
         .env_remove("BALERX_POLICY")
         .current_dir(&work)
         .output()
@@ -223,10 +207,10 @@ fn setup_does_not_install_hooks_and_scan_mentions_a_missing_policy() {
         .expect("quiet scan");
     assert!(!String::from_utf8_lossy(&quiet.stderr).contains("No policy set yet"));
 
-    let install = Command::new(env!("CARGO_BIN_EXE_balerx"))
+    let mut install_command = Command::new(env!("CARGO_BIN_EXE_balerx"));
+    common::isolate_agent_discovery(&mut install_command, &home);
+    let install = install_command
         .args(["guard", "install", "cursor"])
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
         .env_remove("BALERX_POLICY")
         .current_dir(&work)
         .output()
@@ -250,11 +234,10 @@ fn setup_does_not_install_hooks_and_scan_mentions_a_missing_policy() {
     let _ = fs::remove_dir_all(work);
 }
 
-fn rule<'a>(policy: &'a serde_yaml::Value, id: &str) -> &'a serde_yaml::Value {
-    policy["rules"]
-        .as_sequence()
-        .expect("rules")
+fn rule<'a>(policy: &'a Policy, id: &str) -> &'a PolicyRule {
+    policy
+        .rules
         .iter()
-        .find(|rule| rule["id"] == id)
+        .find(|rule| rule.id == id)
         .unwrap_or_else(|| panic!("missing {id}"))
 }

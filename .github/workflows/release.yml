@@ -5,10 +5,9 @@ on:
     tags:
       - 'v*'
 
-permissions:
-  contents: write
-  id-token: write
-  attestations: write
+# No scopes at workflow level. build and macos only read the repo.
+# publish creates the release, signs SHA256SUMS, and attests.
+permissions: {}
 
 concurrency:
   group: release-${{ github.ref }}
@@ -19,6 +18,8 @@ jobs:
     name: Build / ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -27,10 +28,6 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - os: ubuntu-latest
             target: aarch64-unknown-linux-gnu
-          - os: macos-latest
-            target: x86_64-apple-darwin
-          - os: macos-latest
-            target: aarch64-apple-darwin
           - os: windows-latest
             target: x86_64-pc-windows-msvc
           - os: windows-latest
@@ -110,11 +107,95 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  macos:
+    name: Build / apple-darwin
+    # Queue time counts toward this limit, so a runner that is never assigned cannot block publish.
+    runs-on: macos-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build Apple release binaries
+        working-directory: balerx-sensor
+        env:
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          retry_network() {
+            local attempt=1
+            local max=3
+            local delay=15
+            local log="${RUNNER_TEMP}/balerx-retry.log"
+            while true; do
+              if "$@" 2>&1 | tee "${log}"; then
+                return 0
+              fi
+              if [[ "${attempt}" -ge "${max}" ]]; then
+                echo "failed after ${attempt} attempts: $*" >&2
+                return 1
+              fi
+              if ! grep -E -i -q 'could not download|component download failed|failed to download|temporary failure|could not resolve|timed out|connection reset|network is unreachable|spurious network|ssl error|error sending request|unable to access|operation timed out' "${log}"; then
+                echo "command failed for a non-network reason; not retrying: $*" >&2
+                return 1
+              fi
+              echo "network failure on attempt ${attempt}; retrying in ${delay}s: $*" >&2
+              sleep "${delay}"
+              attempt=$((attempt + 1))
+              delay=$((delay * 2))
+            done
+          }
+          retry_network rustup target add x86_64-apple-darwin aarch64-apple-darwin
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            retry_network cargo build --release --locked --target "${target}"
+          done
+
+      - name: Package archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for TARGET in aarch64-apple-darwin x86_64-apple-darwin; do
+            profile="balerx-sensor/target/${TARGET}/release"
+            stage="${RUNNER_TEMP}/balerx-stage"
+            rm -rf "${stage}"
+            mkdir -p "${stage}"
+            cp LICENSE NOTICE "${stage}/"
+            cp "${profile}/balerx" "${stage}/balerx"
+            archive="dist/balerx-${TARGET}.tar.gz"
+            tar --create --gzip --file "${archive}" --directory "${stage}" balerx LICENSE NOTICE
+          done
+
+      - name: Upload x86_64 archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: balerx-x86_64-apple-darwin
+          path: dist/balerx-x86_64-apple-darwin.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload aarch64 archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: balerx-aarch64-apple-darwin
+          path: dist/balerx-aarch64-apple-darwin.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
   publish:
     name: Publish / checksums-sbom-attest
-    needs: build
+    needs: [build, macos]
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

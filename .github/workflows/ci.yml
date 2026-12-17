@@ -1,36 +1,16 @@
 name: CI
 
+# No workflow-level path filter. Gitleaks runs on every pull request, including a
+# README or GIF-only change. On pull_request the Rust matrix runs for every path
+# except the docs-only excludes below. Push to main, any tag, and workflow_dispatch
+# run the full matrix. release.yml is a separate workflow and is not path-filtered.
 on:
   pull_request:
-    paths:
-      - 'balerx-sensor/**'
-      - 'packages/event-schema/**'
-      - 'docs/**'
-      - 'README.md'
-      - 'SECURITY.md'
-      - 'install.sh'
-      - 'install.ps1'
-      - 'LICENSE'
-      - 'NOTICE'
-      - '.gitleaks.toml'
-      - '.github/workflows/ci.yml'
-      - '.github/workflows/release.yml'
   push:
     branches:
       - main
-    paths:
-      - 'balerx-sensor/**'
-      - 'packages/event-schema/**'
-      - 'docs/**'
-      - 'README.md'
-      - 'SECURITY.md'
-      - 'install.sh'
-      - 'install.ps1'
-      - 'LICENSE'
-      - 'NOTICE'
-      - '.gitleaks.toml'
-      - '.github/workflows/ci.yml'
-      - '.github/workflows/release.yml'
+    tags:
+      - '**'
   workflow_dispatch:
 
 permissions:
@@ -41,10 +21,92 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Changes / paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      rust: ${{ steps.gate.outputs.rust }}
+    steps:
+      - name: Check out repository
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Detect changed paths
+        id: filter
+        if: github.event_name == 'pull_request'
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          # some-with-excludes: a leading ! skips that file, and an exclude is final.
+          # '**' runs Rust for everything else, including paths the scanner tests
+          # read outside the crate: docs/cli/** (cli_docs.rs) and .github/**
+          # (scan_dedupe.rs reads .github/actions/scan/action.yml).
+          # Docs-only skips: root README* and *.md (SECURITY.md, community files),
+          # docs/** other than docs/cli/**, and root image or video files.
+          predicate-quantifier: some-with-excludes
+          filters: |
+            rust:
+              - '**'
+              - '.github/**'
+              - 'docs/cli/**'
+              - 'balerx-sensor/**'
+              - 'balerx-sensor/Cargo.toml'
+              - 'balerx-sensor/Cargo.lock'
+              - 'balerx-sensor/rust-toolchain.toml'
+              - 'balerx-sensor/rust-toolchain'
+              - 'balerx-sensor/.cargo/**'
+              - 'install.sh'
+              - 'install.ps1'
+              - 'packaging/**'
+              - '!README*'
+              - '!*.md'
+              - '!SECURITY.md'
+              - '!docs/!(cli)/**'
+              - '!docs/!(cli)*'
+              - '!*.gif'
+              - '!*.png'
+              - '!*.jpg'
+              - '!*.jpeg'
+              - '!*.webp'
+              - '!*.mp4'
+
+      # Push to main, tags, and workflow_dispatch do not consult the filter.
+      # A pull request that does not get true or false fails closed.
+      - name: Decide whether the Rust matrix runs
+        id: gate
+        if: always() && !cancelled()
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          FILTER_RUST: ${{ steps.filter.outputs.rust }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" != "pull_request" ]]; then
+            echo "rust=true" >> "${GITHUB_OUTPUT}"
+            echo "Push to main, tag, or manual run: Rust matrix is not path-filtered."
+          elif [[ "${FILTER_RUST}" == "true" || "${FILTER_RUST}" == "false" ]]; then
+            echo "rust=${FILTER_RUST}" >> "${GITHUB_OUTPUT}"
+            echo "Pull request path filter rust=${FILTER_RUST}"
+          else
+            echo "Path filter did not return true or false." >&2
+            exit 1
+          fi
+
   rust:
     name: Rust / ${{ matrix.os }}
+    needs: changes
+    if: needs.changes.result == 'success' && needs.changes.outputs.rust == 'true'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    # Clippy and the locked tests can use most of a shorter budget, and the
+    # rust-cache post step then hits the job timeout. Saving is already limited
+    # to pushes on main; the extra time is only so that post step can finish.
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -62,6 +124,7 @@ jobs:
         uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
         with:
           workspaces: balerx-sensor
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
       - name: Check formatting
         if: runner.os == 'Linux'
@@ -87,9 +150,75 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Load gitleaks config from the base ref
+        shell: bash
+        run: |
+          set -euo pipefail
+          dest="${RUNNER_TEMP}/gitleaks.toml"
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git show "${{ github.event.pull_request.base.sha }}:.gitleaks.toml" > "$dest"
+          else
+            cp .gitleaks.toml "$dest"
+          fi
+          echo "GITLEAKS_CONFIG=${dest}" >> "$GITHUB_ENV"
+
       - name: Scan the tree with the documented-fixture allowlist
         uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
         env:
           GITHUB_TOKEN: ${{ github.token }}
           GITLEAKS_ENABLE_COMMENTS: 'false'
-          GITLEAKS_CONFIG: .gitleaks.toml
+
+  event-schema:
+    name: Event schema
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: packages/event-schema
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: packages/event-schema/package-lock.json
+
+      - name: Install and test
+        run: npm ci && npm test
+
+  ci-ok:
+    name: ci-ok
+    needs:
+      - changes
+      - rust
+      - secrets
+      - event-schema
+    # A superseded run is cancelled by concurrency. Skipping here avoids posting a
+    # failed ci-ok for that SHA after the replacement run has already passed.
+    # changes, secrets, and event-schema must succeed. Only the Rust matrix may
+    # be skipped. A cancelled or failed Rust job still fails the gate.
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Pass when required jobs succeeded and Rust succeeded or was skipped
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "${RESULTS}" | jq -r 'to_entries[] | "\(.key)=\(.value.result)"'
+          if ! echo "${RESULTS}" | jq -e '
+            .changes.result == "success" and
+            .secrets.result == "success" and
+            .["event-schema"].result == "success" and
+            (.rust.result == "success" or .rust.result == "skipped")
+          ' >/dev/null; then
+            echo "ci-ok failed: changes, secrets, and event-schema must succeed, and rust must succeed or be skipped"
+            exit 1
+          fi

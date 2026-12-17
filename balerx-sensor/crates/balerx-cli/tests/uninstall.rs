@@ -1,3 +1,5 @@
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -57,9 +59,9 @@ fn write_state(home: &Path, data: &Path) {
 fn run(home: &Path, work: &Path, data: &Path, bin: &Path, args: &[&str]) -> std::process::Output {
     let mut last = None;
     for attempt in 0..8 {
-        match Command::new(bin)
-            .env("HOME", home)
-            .env("USERPROFILE", home)
+        let mut command = Command::new(bin);
+        common::isolate_agent_discovery(&mut command, home);
+        match command
             .env("XDG_DATA_HOME", data.join("unused-xdg"))
             .env("LOCALAPPDATA", data.join("unused-local"))
             .env("BALERX_DATA_DIR", data)
@@ -237,9 +239,9 @@ fn purge_removes_an_empty_default_config_dir_only() {
         home.join(".local").join("share").join("balerx")
     };
     write_state(&home, &data);
-    let output = Command::new(env!("CARGO_BIN_EXE_balerx"))
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
+    let mut command = Command::new(env!("CARGO_BIN_EXE_balerx"));
+    common::isolate_agent_discovery(&mut command, &home);
+    let output = command
         .env("LOCALAPPDATA", &local)
         .env_remove("BALERX_DATA_DIR")
         .env_remove("XDG_DATA_HOME")
@@ -271,10 +273,17 @@ fn relative_home_and_data_dir_refuse_purge() {
     fs::write(work.join(".balerx").join("policy.yaml"), "version: 1\n").expect("policy");
     fs::create_dir_all(work.join("balerx")).expect("data");
     fs::write(work.join("balerx").join("notes.txt"), "keep\n").expect("notes");
+    // `BALERX_HOME` would hide the relative HOME this test checks.
+    let path_dir = work.join("empty-path");
+    fs::create_dir_all(&path_dir).expect("empty path");
     let output = Command::new(env!("CARGO_BIN_EXE_balerx"))
         .env("HOME", ".")
         .env("USERPROFILE", ".")
+        .env("PATH", &path_dir)
         .env("BALERX_DATA_DIR", "balerx")
+        .env_remove("BALERX_HOME")
+        .env_remove("BALERX_APPDATA")
+        .env_remove("BALERX_INSTALL_ROOT")
         .env_remove("XDG_DATA_HOME")
         .env_remove("BALERX_POLICY")
         .current_dir(&work)

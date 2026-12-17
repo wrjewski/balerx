@@ -1,7 +1,11 @@
+mod common;
+
 use std::process::Command;
 
 fn run(args: &[&str], no_color_env: bool) -> std::process::Output {
+    let home = common::fixture_dir("update-check");
     let mut command = Command::new(env!("CARGO_BIN_EXE_balerx"));
+    common::isolate_agent_discovery(&mut command, &home);
     command.args(args);
     if no_color_env {
         command.env("NO_COLOR", "1");
@@ -48,9 +52,9 @@ fn self_update_without_check_prints_the_install_command() {
     let text = stdout(&["self-update"]);
     assert!(text.contains("This command does not download or replace the binary."));
     assert!(text.contains(if cfg!(windows) {
-        r#"Invoke-WebRequest "https://raw.githubusercontent.com/wrjewski/balerx/main/install.ps1" -OutFile install.ps1; powershell -ExecutionPolicy Bypass -File .\install.ps1"#
+        r#"$f = Join-Path $env:TEMP ("balerx-install-" + [guid]::NewGuid() + ".ps1"); Invoke-WebRequest -UseBasicParsing "https://raw.githubusercontent.com/wrjewski/balerx/main/install.ps1" -OutFile $f -ErrorAction Stop; if ($?) { powershell -ExecutionPolicy Bypass -File $f }"#
     } else {
-        "curl -fsSL https://raw.githubusercontent.com/wrjewski/balerx/main/install.sh -o install.sh && sh install.sh"
+        r#"f="$(mktemp "${TMPDIR:-/tmp}/balerx-install.XXXXXX")" && curl -fsSL https://raw.githubusercontent.com/wrjewski/balerx/main/install.sh -o "$f" && sh "$f""#
     }));
     assert!(!text.contains("api.github.com"));
     assert!(!text.contains("new version"));

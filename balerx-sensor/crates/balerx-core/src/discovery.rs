@@ -141,42 +141,63 @@ impl AgentDiscovery {
         false
     }
 
-    // macOS .app extension is case-sensitive by convention
-    #[allow(clippy::case_sensitive_file_extension_comparisons)]
     fn find_binary(pattern: &str) -> Option<PathBuf> {
+        // A non-empty `BALERX_INSTALL_ROOT` is the only install tree. An empty
+        // value is ignored. Unset keeps the production roots below.
+        if let Some(root) = nonempty_env_path("BALERX_INSTALL_ROOT") {
+            return binary_in(&root, pattern);
+        }
         if cfg!(target_os = "macos") && pattern.contains(".app") {
-            let applications = PathBuf::from("/Applications");
-            if let Some(app_name) = pattern.split('/').find(|s| s.ends_with(".app")) {
-                let app_path = applications.join(app_name);
-                if app_path.exists() {
-                    return Some(app_path);
-                }
-            }
-        } else if cfg!(target_os = "windows") && pattern.contains(".exe") {
+            return binary_in(Path::new("/Applications"), pattern);
+        }
+        if cfg!(target_os = "windows") && pattern.contains(".exe") {
             let program_files = std::env::var("ProgramFiles").ok()?;
-            let program_files_x86 = std::env::var("ProgramFiles(x86)").ok();
-            let local_app_data = std::env::var("LOCALAPPDATA").ok();
-
-            let search_paths = vec![Some(program_files), program_files_x86, local_app_data];
-
-            for base in search_paths.into_iter().flatten() {
-                let base_path = PathBuf::from(base);
-                if let Some(exe_name) = pattern.split("**").last() {
-                    let exe_name = exe_name.trim_start_matches('/').trim_start_matches('\\');
-                    if let Some(entry) = walkdir::WalkDir::new(&base_path)
-                        .max_depth(3)
-                        .into_iter()
-                        .filter_map(Result::ok)
-                        .find(|e| e.file_name().to_string_lossy() == exe_name)
-                    {
-                        return Some(entry.path().to_path_buf());
+            if let Some(found) = binary_in(Path::new(&program_files), pattern) {
+                return Some(found);
+            }
+            for key in ["ProgramFiles(x86)", "LOCALAPPDATA"] {
+                if let Ok(extra) = std::env::var(key) {
+                    if let Some(found) = binary_in(Path::new(&extra), pattern) {
+                        return Some(found);
                     }
                 }
             }
         }
-
         None
     }
+}
+
+fn nonempty_env_path(key: &str) -> Option<PathBuf> {
+    let value = std::env::var_os(key)?;
+    if value.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(value))
+    }
+}
+
+// macOS .app extension is case-sensitive by convention.
+#[allow(clippy::case_sensitive_file_extension_comparisons)]
+fn binary_in(root: &Path, pattern: &str) -> Option<PathBuf> {
+    if pattern.contains(".app") {
+        let app_name = pattern.split('/').find(|part| part.ends_with(".app"))?;
+        let app_path = root.join(app_name);
+        return app_path.exists().then_some(app_path);
+    }
+    if pattern.contains(".exe") {
+        let exe_name = pattern.split("**").last()?;
+        let exe_name = exe_name.trim_start_matches(['/', '\\']);
+        if exe_name.is_empty() {
+            return None;
+        }
+        return walkdir::WalkDir::new(root)
+            .max_depth(3)
+            .into_iter()
+            .filter_map(Result::ok)
+            .find(|entry| entry.file_name().to_string_lossy() == exe_name)
+            .map(walkdir::DirEntry::into_path);
+    }
+    None
 }
 
 fn remember_config(paths: &mut Vec<PathBuf>, expanded: PathBuf) {
@@ -187,7 +208,10 @@ fn remember_config(paths: &mut Vec<PathBuf>, expanded: PathBuf) {
     {
         return;
     }
-    paths.push(expanded.canonicalize().unwrap_or(expanded));
+    // Keep the path discovery found. Canonicalizing here would hide a symlink
+    // between the scan root and the file, and would also turn a symlink scan
+    // root into a path that no longer sits under that root.
+    paths.push(expanded);
 }
 
 fn os_file_key(path: &Path) -> Option<ConfigFileKey> {
@@ -278,15 +302,50 @@ impl ConfigScanner {
     ///
     /// # Errors
     /// Returns an error if the file cannot be read or parsed
-    pub fn scan_config(&self, path: &PathBuf) -> anyhow::Result<ScanConfigResult> {
+    pub fn scan_config(&self, path: &Path) -> anyhow::Result<ScanConfigResult> {
+        self.scan_config_in(path, None)
+    }
+
+    /// Scan `path` using the path that was discovered, before it is canonicalized.
+    ///
+    /// A directory symlink between the project root and the file is refused.
+    /// A path that is already outside the project and the home directory is refused.
+    ///
+    /// # Errors
+    /// Returns an error if the file cannot be read.
+    pub fn scan_config_in(
+        &self,
+        path: &Path,
+        scan_root: Option<&Path>,
+    ) -> anyhow::Result<ScanConfigResult> {
         let mut result = ScanConfigResult {
-            path: path.clone(),
+            path: path.to_path_buf(),
             mcp_config: None,
             secrets_found: Vec::new(),
             issues: Vec::new(),
+            skip: None,
         };
 
-        let content = std::fs::read_to_string(path)?;
+        let content = match crate::read_limit::confinement_for(path, scan_root) {
+            crate::read_limit::Confinement::Refuse => {
+                result.skip = Some(crate::read_limit::ReadSkip::SymlinkEscapes);
+                return Ok(result);
+            }
+            crate::read_limit::Confinement::Strict(root) => {
+                crate::read_limit::read_untrusted(path, &root)
+            }
+            crate::read_limit::Confinement::Within(root) => {
+                crate::read_limit::read_within(path, &root)
+            }
+        };
+        let content = match content {
+            crate::read_limit::UntrustedRead::Text(content) => content,
+            crate::read_limit::UntrustedRead::Skip(reason) => {
+                result.skip = Some(reason);
+                return Ok(result);
+            }
+            crate::read_limit::UntrustedRead::Io(error) => return Err(error.into()),
+        };
         let content = config::strip_utf8_bom(&content);
         let inspected = config::inspect_contents(path, content);
         result.issues = inspected.issues;
@@ -317,6 +376,7 @@ pub struct ScanConfigResult {
     pub mcp_config: Option<McpConfig>,
     pub secrets_found: Vec<crate::secret::SecretMatch>,
     pub issues: Vec<crate::config::ConfigIssue>,
+    pub skip: Option<crate::read_limit::ReadSkip>,
 }
 
 #[cfg(test)]
@@ -449,5 +509,39 @@ mod tests {
         assert!(scanner.scan_config(&root).is_err());
         assert!(scanner.scan_config(&missing).is_err());
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn installed_binary_search_stays_inside_one_root() {
+        let root = unique_root("install-root");
+        let outside = unique_root("install-outside");
+        fs::create_dir_all(outside.join("Cursor")).expect("outside dir");
+        fs::write(outside.join("Cursor").join("Cursor.exe"), b"").expect("outside exe");
+        fs::create_dir_all(outside.join("Cursor.app")).expect("outside app");
+        assert!(super::binary_in(&root, "**/Cursor.exe").is_none());
+        assert!(super::binary_in(&root, "**/Cursor.app/Contents/MacOS/Cursor").is_none());
+
+        let too_deep = unique_root("install-deep");
+        let deep = too_deep.join("a").join("b").join("c");
+        fs::create_dir_all(&deep).expect("deep dir");
+        fs::write(deep.join("Cursor.exe"), b"").expect("deep exe");
+        assert!(super::binary_in(&too_deep, "**/Cursor.exe").is_none());
+
+        fs::create_dir_all(root.join("Apps").join("Cursor.app")).expect("nested app");
+        assert!(super::binary_in(&root, "**/Cursor.app/Contents/MacOS/Cursor").is_none());
+        fs::create_dir_all(root.join("Cursor.app")).expect("app");
+        assert_eq!(
+            super::binary_in(&root, "**/Cursor.app/Contents/MacOS/Cursor"),
+            Some(root.join("Cursor.app"))
+        );
+
+        let exe = root.join("Programs").join("cursor").join("Cursor.exe");
+        fs::create_dir_all(exe.parent().expect("parent")).expect("programs");
+        fs::write(&exe, b"").expect("exe");
+        assert_eq!(super::binary_in(&root, "**/Cursor.exe"), Some(exe));
+
+        fs::remove_dir_all(&root).ok();
+        fs::remove_dir_all(&outside).ok();
+        fs::remove_dir_all(&too_deep).ok();
     }
 }

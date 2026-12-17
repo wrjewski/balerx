@@ -1,3 +1,5 @@
+mod common;
+
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -18,10 +20,10 @@ fn temp_dir(label: &str) -> PathBuf {
 }
 
 fn write_balanced(home: &Path) {
-    let output = Command::new(env!("CARGO_BIN_EXE_balerx"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_balerx"));
+    common::isolate_agent_discovery(&mut command, home);
+    let output = command
         .args(["setup", "--preset", "balanced"])
-        .env("HOME", home)
-        .env("USERPROFILE", home)
         .env_remove("BALERX_POLICY")
         .current_dir(home)
         .output()
@@ -34,10 +36,10 @@ fn write_balanced(home: &Path) {
 }
 
 fn hook(home: &Path, event: &str, payload: &str) -> (i32, String) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_balerx"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_balerx"));
+    common::isolate_agent_discovery(&mut command, home);
+    let mut child = command
         .args(["hook", "--event-type", event])
-        .env("HOME", home)
-        .env("USERPROFILE", home)
         .env("BALERX_DATA_DIR", home.join("data"))
         .env_remove("BALERX_POLICY")
         .stdin(Stdio::piped())
@@ -225,10 +227,10 @@ fn deny_survives_fail_open_timeout() {
 #[test]
 fn strict_preset_is_fail_closed_with_raised_timeout() {
     let home = temp_dir("strict");
-    let output = Command::new(env!("CARGO_BIN_EXE_balerx"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_balerx"));
+    common::isolate_agent_discovery(&mut command, &home);
+    let output = command
         .args(["setup", "--preset", "strict"])
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
         .env_remove("BALERX_POLICY")
         .current_dir(&home)
         .output()

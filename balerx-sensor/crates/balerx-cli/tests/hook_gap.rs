@@ -110,7 +110,10 @@ fn installed_hook_clears_hook_gap() {
 
 #[test]
 fn guard_install_help_keeps_the_documented_agent_values() {
-    let output = Command::new(env!("CARGO_BIN_EXE_balerx"))
+    let home = temp_dir("help");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_balerx"));
+    common::isolate_agent_discovery(&mut command, &home);
+    let output = command
         .args(["guard", "install", "--help"])
         .output()
         .expect("help");
@@ -128,10 +131,10 @@ fn unknown_agent_lists_the_documented_values() {
         vec!["guard", "install", "Claude Code"],
         vec!["guard", "uninstall", "claude"],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_balerx"))
-            .args(&args)
-            .output()
-            .expect("run");
+        let home = temp_dir("unknown");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_balerx"));
+        common::isolate_agent_discovery(&mut command, &home);
+        let output = command.args(&args).output().expect("run");
         let err = String::from_utf8_lossy(&output.stderr);
         assert_eq!(
             output.status.code(),

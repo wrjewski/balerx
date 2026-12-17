@@ -20,18 +20,15 @@ fn temp_dir(label: &str) -> PathBuf {
 
 fn balerx(home: &std::path::Path, args: &[&str], columns: &str) -> std::process::Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_balerx"));
+    common::isolate_agent_discovery(&mut command, home);
     command
         .args(args)
-        .env("HOME", home)
-        .env("USERPROFILE", home)
         .env("COLUMNS", columns)
         .env_remove("NO_COLOR")
         .env_remove("BALERX_POLICY")
-        .current_dir(home);
-    if args.first().copied() == Some("scan") {
-        common::isolate_agent_discovery(&mut command, home);
-    }
-    command.output().expect("run balerx")
+        .current_dir(home)
+        .output()
+        .expect("run balerx")
 }
 
 fn stdout_of(output: &std::process::Output) -> String {
@@ -82,10 +79,10 @@ fn setup_and_policy_init_print_the_banner_and_scans_do_not() {
     );
     assert!(!narrow_out.contains('\u{1b}'), "{narrow_out}");
 
-    let plain = Command::new(env!("CARGO_BIN_EXE_balerx"))
+    let mut plain_command = Command::new(env!("CARGO_BIN_EXE_balerx"));
+    common::isolate_agent_discovery(&mut plain_command, &home);
+    let plain = plain_command
         .args(["setup", "--yes", "--replace", "--no-color"])
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
         .env("COLUMNS", "100")
         .env("NO_COLOR", "1")
         .env_remove("BALERX_POLICY")
@@ -113,10 +110,10 @@ fn setup_and_policy_init_print_the_banner_and_scans_do_not() {
     assert!(!file_out.contains("Security for AI agents"), "{file_out}");
     assert!(!file_out.contains('\u{1b}'), "{file_out}");
 
-    let mut hook = Command::new(env!("CARGO_BIN_EXE_balerx"))
+    let mut hook_command = Command::new(env!("CARGO_BIN_EXE_balerx"));
+    common::isolate_agent_discovery(&mut hook_command, &home);
+    let mut hook = hook_command
         .args(["hook", "--event-type", "pre_tool_use"])
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
         .env("COLUMNS", "100")
         .env("BALERX_POLICY", "/tmp/balerx-missing-banner-policy.yaml")
         .env("BALERX_DATA_DIR", home.join("data"))

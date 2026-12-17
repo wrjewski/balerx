@@ -162,7 +162,10 @@ impl SecretDetector {
         let mut specific_spans = Vec::new();
 
         for (name, regex, severity) in &self.patterns {
-            if let Ok(Some(mat)) = regex.find(text) {
+            for mat in regex.find_iter(text).flatten() {
+                if mat.as_str().is_empty() {
+                    continue;
+                }
                 if specific_spans
                     .iter()
                     .any(|(start, end)| mat.start() < *end && mat.end() > *start)
@@ -295,13 +298,66 @@ fn is_documentation_example(value: &str) -> bool {
 }
 
 fn redact_secret(value: &str) -> String {
-    if value.len() <= 8 {
+    let mut chars = value.chars();
+    let prefix: String = chars.by_ref().take(4).collect();
+    if chars.next().is_none() && prefix.chars().count() <= 8 {
+        return "***REDACTED***".to_string();
+    }
+    if value.chars().count() <= 8 {
         "***REDACTED***".to_string()
     } else {
-        let prefix_len = value.len().min(4);
-        let prefix = &value[..prefix_len];
         format!("{prefix}***REDACTED***")
     }
+}
+
+/// Replace every secret-pattern match. Used before a value is stored or uploaded.
+#[must_use]
+pub fn redact_known_secrets(text: &str) -> String {
+    let detector = shared_detector();
+    let mut spans = Vec::new();
+    for (_, regex, _) in &detector.patterns {
+        for mat in regex.find_iter(text).flatten() {
+            if mat.as_str().is_empty() || is_documentation_example(mat.as_str()) {
+                continue;
+            }
+            spans.push((mat.start(), mat.end()));
+        }
+    }
+    if spans.is_empty() {
+        return text.to_string();
+    }
+    spans.sort_by_key(|span| span.0);
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in spans {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    let mut out = String::new();
+    let mut cursor = 0;
+    for (start, end) in merged {
+        if start < cursor || start > text.len() || end > text.len() || !text.is_char_boundary(start)
+        {
+            continue;
+        }
+        out.push_str(&text[cursor..start]);
+        out.push_str("[REDACTED]");
+        cursor = end;
+    }
+    if cursor <= text.len() && text.is_char_boundary(cursor) {
+        out.push_str(&text[cursor..]);
+    }
+    out
+}
+
+fn shared_detector() -> &'static SecretDetector {
+    static DETECTOR: LazyLock<SecretDetector> =
+        LazyLock::new(|| SecretDetector::new().expect("secret patterns"));
+    &DETECTOR
 }
 
 #[cfg(test)]
@@ -359,5 +415,29 @@ mod tests {
         assert_ne!(loc_a.location, loc_b.location);
         assert!(!loc_a.redacted_value.contains(&token_a[4..]));
         assert!(!loc_b.redacted_value.contains(&token_b[4..]));
+    }
+
+    #[test]
+    fn every_match_in_one_string_is_reported() {
+        let token_a = github_token('a');
+        let token_b = github_token('b');
+        let text = format!("{token_a} and {token_b}");
+        let detector = SecretDetector::new().unwrap();
+        let github: Vec<_> = detector
+            .scan_text(&text, "inline")
+            .into_iter()
+            .filter(|item| item.pattern_name == "GitHub Token")
+            .collect();
+        assert_eq!(github.len(), 2, "{github:?}");
+        assert!(!github[0].redacted_value.contains(&token_a[4..]));
+        assert!(!github[1].redacted_value.contains(&token_b[4..]));
+    }
+
+    #[test]
+    fn redact_secret_keeps_a_char_boundary_on_multibyte_text() {
+        let value = format!("{}{}", "é".repeat(3), "A".repeat(20));
+        let redacted = redact_secret(&value);
+        assert!(redacted.contains("REDACTED"));
+        assert!(redacted.chars().count() < value.chars().count());
     }
 }

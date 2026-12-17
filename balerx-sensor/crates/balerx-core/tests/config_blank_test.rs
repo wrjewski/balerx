@@ -113,6 +113,17 @@ fn empty_yaml_is_info_and_a_filled_yaml_file_is_left_alone() {
 }
 
 #[test]
+fn malformed_yaml_is_not_a_config_finding() {
+    let broken = inspect_contents(Path::new(".aider.conf.yml"), "model: [\n");
+    assert!(
+        broken.issues.is_empty(),
+        "malformed YAML is not a config finding: {:?}",
+        broken.issues
+    );
+    assert!(broken.mcp.is_none());
+}
+
+#[test]
 fn bom_prefixed_json_parses() {
     let path = fixtures().join("bom-valid.json");
     let config = McpConfig::parse_file(&path).expect("BOM JSON parses");

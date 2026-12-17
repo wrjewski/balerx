@@ -1,3 +1,5 @@
+mod common;
+
 use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::io::{Read, Write};
@@ -177,7 +179,9 @@ fn start_local_ingest() -> (String, std::thread::JoinHandle<String>) {
 }
 
 fn upload_command() -> Command {
+    let home = temp_dir("upload-home");
     let mut command = Command::new(env!("CARGO_BIN_EXE_balerx"));
+    common::isolate_agent_discovery(&mut command, &home);
     command
         .env_remove("BALERX_API_KEY")
         .env_remove("BALERX_API_URL")

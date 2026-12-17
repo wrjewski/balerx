@@ -271,7 +271,7 @@ fn redact_fragment(fragment: &str) -> String {
 #[must_use]
 pub fn redact_evidence_value(value: &serde_json::Value) -> serde_json::Value {
     match value {
-        serde_json::Value::String(s) => serde_json::Value::String(redact_url(s)),
+        serde_json::Value::String(s) => serde_json::Value::String(redact_uploaded_text(s)),
         serde_json::Value::Object(map) => {
             let mut redacted = serde_json::Map::new();
             for (k, v) in map {
@@ -309,6 +309,12 @@ const SECRET_FLAG_WORDS: &[&str] = &[
 #[must_use]
 pub fn redact_command_line(command: &str) -> String {
     redact_text(command)
+}
+
+/// Redact URLs, command secrets, and known secret patterns in text that may be uploaded.
+#[must_use]
+pub fn redact_uploaded_text(text: &str) -> String {
+    crate::secret::redact_known_secrets(&redact_command_line(text))
 }
 
 /// Redact `command` and `args` together so a shell in `command` still
@@ -399,7 +405,25 @@ fn is_shell_base(command: &str) -> bool {
 }
 
 fn redact_text(text: &str) -> String {
-    redact_sensitive_inline(&redact_url(text))
+    redact_inline_assignments(&redact_sensitive_inline(&redact_url(text)))
+}
+
+static ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s'"\\]+)"#)
+        .expect("assignment regex")
+});
+
+fn redact_inline_assignments(text: &str) -> String {
+    ASSIGNMENT_RE
+        .replace_all(text, |caps: &regex::Captures| {
+            let key = caps.get(1).map_or("", |item| item.as_str());
+            if flag_name_is_secret(key) || is_secret_param(key) {
+                format!("{key}=[REDACTED]")
+            } else {
+                caps.get(0).map_or("", |item| item.as_str()).to_string()
+            }
+        })
+        .into_owned()
 }
 
 fn redact_sensitive_inline(text: &str) -> String {
@@ -713,6 +737,15 @@ mod tests {
         assert_eq!(redacted[0], "curl");
         assert_eq!(redacted[1], "--token");
         assert_eq!(redacted[2], "[REDACTED]");
+    }
+
+    #[test]
+    fn redact_command_line_assignment_with_spaces() {
+        let redacted = redact_command_line("TOKEN = fake-password-1234");
+        assert_eq!(redacted, "TOKEN=[REDACTED]");
+        assert!(!redacted.contains("fake-password-1234"));
+        let benign = redact_command_line("mode = fast");
+        assert_eq!(benign, "mode = fast");
     }
 
     #[test]
