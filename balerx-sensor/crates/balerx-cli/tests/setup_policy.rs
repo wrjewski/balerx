@@ -4,6 +4,8 @@ use balerx_core::policy::{Policy, PolicyAction, PolicyRule};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(unix)]
+use std::time::Duration;
 
 fn temp_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -240,4 +242,136 @@ fn rule<'a>(policy: &'a Policy, id: &str) -> &'a PolicyRule {
         .iter()
         .find(|rule| rule.id == id)
         .unwrap_or_else(|| panic!("missing {id}"))
+}
+
+#[cfg(unix)]
+const PTY_DRIVER: &str = r#"
+import errno, os, pty, select, sys, time
+
+cmd = sys.argv[1:-1]
+keys = bytes.fromhex(sys.argv[-1])
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp(cmd[0], cmd)
+start = time.time()
+buf = bytearray()
+while time.time() - start < 5:
+    ready, _, _ = select.select([fd], [], [], 0.05)
+    if fd in ready:
+        try:
+            chunk = os.read(fd, 8192)
+        except OSError as err:
+            if err.errno == errno.EIO:
+                break
+            raise
+        if not chunk:
+            break
+        buf.extend(chunk)
+    if time.time() - start > 0.15:
+        try:
+            os.write(fd, keys)
+        except OSError:
+            pass
+else:
+    os.kill(pid, 9)
+    sys.stderr.write("timeout waiting for balerx to exit\n")
+    sys.exit(124)
+_wpid, status = os.waitpid(pid, 0)
+sys.stdout.buffer.write(bytes(buf))
+sys.exit(os.waitstatus_to_exitcode(status))
+"#;
+
+#[cfg(unix)]
+fn python3() -> Option<&'static str> {
+    ["/usr/bin/python3", "/usr/local/bin/python3"]
+        .into_iter()
+        .find(|path| Path::new(path).is_file())
+}
+
+#[cfg(unix)]
+fn run_pty(home: &Path, args: &[&str], keys_hex: &str) -> std::process::Output {
+    let python = python3().expect("python3 for pty tests");
+    let mut command = Command::new(python);
+    common::isolate_agent_discovery(&mut command, home);
+    command
+        .args(["-c", PTY_DRIVER, env!("CARGO_BIN_EXE_balerx")])
+        .args(args)
+        .arg(keys_hex)
+        .env_remove("BALERX_POLICY")
+        .env("TERM", "xterm")
+        .env("NO_COLOR", "1")
+        .current_dir(home)
+        .output()
+        .expect("python pty driver")
+}
+
+#[cfg(unix)]
+#[test]
+fn setup_ctrl_d_exits_without_hanging() {
+    let home = temp_dir("eof-setup");
+    let started = std::time::Instant::now();
+    let output = run_pty(&home, &["setup"], "04");
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "setup hung on Ctrl-D: {:?}",
+        started.elapsed()
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_ne!(
+        output.status.code(),
+        Some(124),
+        "pty timeout:\n{stderr}\n{stdout}"
+    );
+    assert!(
+        output.status.success(),
+        "setup Ctrl-D should exit 0: {stderr}\n{stdout}"
+    );
+    assert!(
+        stdout.contains("Setup cancelled. No policy was written."),
+        "missing setup cancel text:\n{stdout}\n{stderr}"
+    );
+    assert!(
+        !policy_file(&home).is_file(),
+        "setup wrote a policy after Ctrl-D"
+    );
+    let _ = fs::remove_dir_all(home);
+}
+
+#[cfg(unix)]
+#[test]
+fn policy_edit_ctrl_d_uses_edit_cancel_text() {
+    let home = temp_dir("eof-edit");
+    fs::create_dir_all(home.join(".balerx")).expect("dir");
+    let path = policy_file(&home);
+    let original = "version: \"1.0.0\"\nrules: []\n";
+    fs::write(&path, original).expect("seed");
+    let started = std::time::Instant::now();
+    let output = run_pty(&home, &["policy", "edit"], "04");
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "policy edit hung on Ctrl-D: {:?}",
+        started.elapsed()
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_ne!(
+        output.status.code(),
+        Some(124),
+        "pty timeout:\n{stderr}\n{stdout}"
+    );
+    assert!(
+        output.status.success(),
+        "policy edit Ctrl-D should exit 0: {stderr}\n{stdout}"
+    );
+    assert!(
+        stdout.contains("Policy edit cancelled. The existing file was not changed."),
+        "missing policy edit cancel text:\n{stdout}\n{stderr}"
+    );
+    assert!(
+        !stdout.contains("--yes") && !stderr.contains("--yes") && !stderr.contains("--replace"),
+        "policy edit cancel used the setup replace message:\n{stdout}\n{stderr}"
+    );
+    assert_eq!(fs::read_to_string(&path).expect("unchanged"), original);
+    let _ = fs::remove_dir_all(home);
 }

@@ -67,9 +67,8 @@ pub fn run(args: &UninstallArgs, no_color: bool) -> Result<()> {
     print_plan(&plan, args.purge);
     if !args.yes && !std::io::stdin().is_terminal() {
         println!("No terminal attached. Nothing was removed.");
-        println!("Run: balerx uninstall --yes");
-        println!("Run: balerx uninstall --purge --yes");
-        return Ok(());
+        println!("{}", non_tty_rerun_hint(args.purge));
+        anyhow::bail!("No terminal attached. Nothing was removed.");
     }
     if let Some(message) = &plan.refusal {
         anyhow::bail!(message.clone());
@@ -241,6 +240,14 @@ fn print_plan(plan: &Plan, purge: bool) {
     }
     if let Some(message) = &plan.refusal {
         println!("{message}");
+    }
+}
+
+fn non_tty_rerun_hint(purge: bool) -> &'static str {
+    if purge {
+        "Run: balerx uninstall --purge --yes"
+    } else {
+        "Run: balerx uninstall --yes"
     }
 }
 
@@ -619,6 +626,15 @@ mod tests {
         assert!(owned.kept.iter().any(|path| path.ends_with("balerx.exe")));
         let _ = fs::remove_dir_all(root);
         let _ = fs::remove_dir_all(config.parent().expect("parent"));
+    }
+
+    #[test]
+    fn non_tty_hint_includes_purge_when_purge_was_passed() {
+        assert_eq!(non_tty_rerun_hint(false), "Run: balerx uninstall --yes");
+        assert_eq!(
+            non_tty_rerun_hint(true),
+            "Run: balerx uninstall --purge --yes"
+        );
     }
 
     #[test]

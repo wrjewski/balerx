@@ -17,23 +17,46 @@ The clip is a fake home at `/home/demo`: a Cursor config, a Claude Code config, 
 
 `balerx scan` reads agent config files it can open, plus the current directory when it looks for suspicious instruction text. Findings store a redacted secret (a short prefix and `REDACTED`) rather than the secret itself. Credentials in MCP server URLs, meaning userinfo and sensitive query parameters, are redacted in terminal, JSON, SARIF, HTML, the lockfile, and upload. Userinfo is taken from the `@` in the authority only, so a path such as `/pkg@latest` stays. A `/` inside what looks like userinfo ends the authority, so that value is a path and is not redacted. Values that appear only in a URL path are not redacted.
 
-Prompt text is not collected. Tool-argument capture is off. The activity log is metadata: time, agent, action, a resource (a file path or a URL), and the allow or deny decision. Shell commands are redacted before they are stored, before `balerx log` prints them, and again before upload. Paths under the home directory are stored home-relative (`~/...`). `balerx upload` deletes `tool_args` from each log line and redacts secrets in the remaining fields. An opt-in activity upload also sends the machine hostname, the OS user, and the working directory. This version has no flag that turns prompt or tool-argument capture on.
+Prompt text is not collected. Tool-argument capture is off. The activity log is metadata: time, agent, action, a resource (a file path or a URL), and the allow or deny decision. Each line's `metadata` also records `machine` (hostname), `user` (the OS user), `os` (the OS family), and `cwd` (the working directory, home-relative as `~/...`). Shell commands are redacted before they are stored, before `balerx log` prints them, and again before upload. Paths under the home directory are stored home-relative (`~/...`). `balerx upload` deletes `tool_args` from each log line and redacts secrets in the remaining fields. An opt-in activity upload still sends `metadata.machine`, `metadata.user`, `metadata.os`, and `metadata.cwd`. This version has no flag that turns prompt or tool-argument capture on.
+
+A scan JSON `device` object records `hostname`, `platform` (OS family: `linux`, `macos`, or `windows`), `os_version`, `id` (null in this version), and `balerx_version`. `balerx scan --redact-device` (alias `--no-device`) replaces `hostname` and `os_version` with `[REDACTED]` and clears `id` in that run's terminal report, JSON (`--json` and `--format json`), and HTML. `platform` and `balerx_version` stay. `balerx log view --json` prints the newest window as a JSON array. `balerx log view --json-out FILE` writes that window as JSON lines. `--redact-device` replaces `machine`, `user`, and `cwd` with `[REDACTED]` in both. The text view does not print those fields. `os` stays. The activity log on disk is not changed. `balerx upload --scan` sends the device fields in the file you pass: `hostname`, `platform`, `os_version`, `id` when set, and `balerx_version`. It does not put a hostname back into a file written with `--redact-device`. A lockfile-only upload sends `device.hostname` from this machine. `balerx upload --activity-log` sends `metadata.machine`, `metadata.user`, `metadata.os`, and `metadata.cwd`.
 
 Nothing is uploaded unless you run `balerx upload` or `balerx policy pull` with an API URL and an API key. `balerx version --check` and `balerx self-update --check` are the only other network commands. Each sends one HTTPS GET to the public GitHub releases API and includes no account or machine data. They do not run unless you pass `--check`.
 
 ## Install
 
-Supported platforms are Windows, macOS, and Linux. The commands are the same on each. Prebuilt binaries are GitHub Releases. The current scanner version is 0.2.1.
+Supported platforms are Windows, macOS, and Linux x86_64 / aarch64. The commands are the same on each. Prebuilt binaries are GitHub Releases. The current scanner version is 0.2.1.
+
+Linux prebuilt archives are GNU (`*-unknown-linux-gnu`) and need **glibc 2.38 or newer**. That matches Ubuntu 24.04, Debian 13, Fedora 39, and newer. Ubuntu 22.04, Debian 12, RHEL / Rocky / AlmaLinux 9, Amazon Linux 2023, and Alpine (musl) cannot run the GNU binary; use a static musl build (not published) or build from source. `install.sh` checks this before it downloads and stops with that list when the C library is too old or is musl.
 
 ### Prebuilt binary
 
-The scripts download only from `https://github.com/wrjewski/balerx/releases/`. `BALERX_REPO` and `BALERX_RELEASE_BASE_URL` are ignored. Set `BALERX_VERSION` to any `vX.Y.Z` release tag (the leading `v` is optional) to pin a release; anything else is rejected. The script checks `SHA256SUMS`. When `cosign` is on `PATH`, it verifies `SHA256SUMS.bundle` against the wrjewski/balerx release workflow for that exact tag. When `cosign` is missing and `gh` can verify artifact attestations, the script uses `gh attestation verify` with the release workflow and the same tag. Otherwise it prints a warning and keeps the checksum check. If the checksum file is missing, the script prints the `cargo install` command below and exits.
+The scripts download only from `https://github.com/wrjewski/balerx/releases/`. `BALERX_REPO`, `BALERX_GITHUB_REPO`, and `BALERX_RELEASE_BASE_URL` are ignored; the installer prints a warning if any of them is set. `BALERX_RELEASE_BASE_URL` cannot retarget downloads. Set `BALERX_VERSION` to any `vX.Y.Z` release tag (the leading `v` is optional) to pin a release; anything else is rejected. The Installed screen banner shows that tag. The script checks `SHA256SUMS` from that same GitHub release before it copies the binary. A missing tag (HTTP 404), a network failure, and a checksum mismatch or a missing checksum line each print their own error and stop. When `cosign` is on `PATH`, it verifies `SHA256SUMS.bundle` against the wrjewski/balerx release workflow for that exact tag. When `cosign` is missing and `gh` can verify artifact attestations, the script uses `gh attestation verify` with the release workflow and the same tag. When `cosign` is missing, the script also prints the `cosign verify-blob` command. The checksum check still has to match. `install.sh` refuses to download when `HOME` is unset. Git Bash (MINGW, MSYS, and Cygwin) installs `balerx.exe`. After install, the script runs `balerx --version`.
 
 Linux or macOS, into `$HOME/.local/bin`. The script is saved outside the current directory. This is the same command `balerx self-update` prints:
 
 ```bash
 f="$(mktemp "${TMPDIR:-/tmp}/balerx-install.XXXXXX")" && curl -fsSL https://raw.githubusercontent.com/wrjewski/balerx/main/install.sh -o "$f" && sh "$f"
 balerx --version
+```
+
+Pin the installer itself to a git tag (the script in that tree). Replace `v0.2.0` with the release you want:
+
+```bash
+f="$(mktemp "${TMPDIR:-/tmp}/balerx-install.XXXXXX")" && curl -fsSL https://raw.githubusercontent.com/wrjewski/balerx/v0.2.0/install.sh -o "$f" && sh "$f"
+```
+
+https://balerxgate.com/install.sh is the same script as the GitHub copy (cached about five minutes). Prefer a tag URL when you need a pinned script.
+
+Check the installer script against `SHA256SUMS` from that same release. Current published releases hash the platform archives only. Starting with the next scanner tag, `SHA256SUMS` also lists `install.sh` and `install.ps1`, and those files are attached to the GitHub Release:
+
+```bash
+TAG=v0.2.0
+curl -fsSL "https://raw.githubusercontent.com/wrjewski/balerx/${TAG}/install.sh" -o install.sh
+# After a release that includes install.sh in SHA256SUMS:
+# curl -fsSL "https://github.com/wrjewski/balerx/releases/download/${TAG}/SHA256SUMS" -o SHA256SUMS
+# grep ' install.sh$' SHA256SUMS | sha256sum -c
+sha256sum install.sh
 ```
 
 Windows, into `%LOCALAPPDATA%\balerx` (`balerx.exe`).
@@ -55,7 +78,22 @@ $f = Join-Path $env:TEMP ("balerx-install-" + [guid]::NewGuid() + ".ps1"); Invok
 
 `-ExecutionPolicy Bypass` applies only to that one installer process. That process updates its own `PATH`. This window does not, so open a new terminal afterward, or use `irm ... | iex`.
 
-The archive names are `balerx-x86_64-unknown-linux-gnu.tar.gz`, `balerx-aarch64-unknown-linux-gnu.tar.gz`, `balerx-x86_64-apple-darwin.tar.gz`, `balerx-aarch64-apple-darwin.tar.gz`, `balerx-x86_64-pc-windows-msvc.zip`, and `balerx-aarch64-pc-windows-msvc.zip`. The Windows executable is not Authenticode-signed. `SHA256SUMS` is signed. See Troubleshooting for SmartScreen.
+The archive names are `balerx-x86_64-unknown-linux-gnu.tar.gz`, `balerx-aarch64-unknown-linux-gnu.tar.gz`, `balerx-x86_64-apple-darwin.tar.gz`, `balerx-aarch64-apple-darwin.tar.gz`, `balerx-x86_64-pc-windows-msvc.zip`, and `balerx-aarch64-pc-windows-msvc.zip`. The Windows executable is not Authenticode-signed. `SHA256SUMS` is signed with keyless Sigstore (`SHA256SUMS.bundle` on the same GitHub Release). See Troubleshooting for SmartScreen.
+
+### Verify a release with cosign
+
+Every GitHub Release attaches `SHA256SUMS` and `SHA256SUMS.bundle`. Cosign is optional: the installer checks the sums always, and verifies the bundle only when `cosign` is on `PATH`. To verify by hand (this is the command the installer prints; `v0.2.0` is a published tag — use the tag you downloaded):
+
+```bash
+curl -fsSL https://github.com/wrjewski/balerx/releases/download/v0.2.0/SHA256SUMS -o SHA256SUMS
+curl -fsSL https://github.com/wrjewski/balerx/releases/download/v0.2.0/SHA256SUMS.bundle -o SHA256SUMS.bundle
+cosign verify-blob --bundle SHA256SUMS.bundle --certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-identity-regexp '^https://github.com/wrjewski/balerx/\.github/workflows/release\.yml@refs/tags/v0\.2\.0$' SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS
+```
+
+This command needs **cosign v3** (for example 3.1.4). Cosign v2 (for example 2.4.1) fails with `bundle does not contain cert`.
+
+The identity regexp is the release workflow at that exact tag. Later tags use the same files and the same issuer; replace `v0.2.0` / `v0\.2\.0` with that tag. If `cosign` is missing, `gh attestation verify` of the archive with `--repo wrjewski/balerx --signer-workflow wrjewski/balerx/.github/workflows/release.yml --source-ref refs/tags/v0.2.0` is the fallback the installer uses.
 
 ### Build from source
 
@@ -177,7 +215,7 @@ FINDINGS:
 
 Each finding is a box. The first line is the severity, the title, and the rule code in parentheses. `Agent` is the discovered product. `Resource` is the config file. The suggested fix is the next edit to make.
 
-That printout is one Cursor config, so it has no Guard coverage line. A scan that also finds VS Code with GitHub Copilot or Codex CLI adds a line under that agent: `Guard hooks are not available for VS Code with GitHub Copilot yet, so its tool calls aren't intercepted. The scan still checks its config.` The line is not a finding. When `~/.balerx/policy.yaml` is missing, stderr includes `No policy set yet. Run: balerx setup`. HOOK-GAP-001 suggests `Run: balerx guard install claude-code` or `Run: balerx guard install cursor`, plus `More: https://balerxgate.com/docs/guard`. An empty config is info: `Configuration file is empty`. The suggested contents follow the file: `{ "servers": {} }` for VS Code `mcp.json`, `{ "mcpServers": {} }` for Cursor, Claude, Windsurf, Cline, Roo, and Gemini JSON, and `[mcp_servers]` for Codex TOML.
+That printout is one Cursor config, so it has no Guard coverage line. A scan that also finds VS Code with GitHub Copilot or Codex CLI adds a line under that agent: `Guard hooks are not available for VS Code with GitHub Copilot yet, so its tool calls aren't intercepted. The scan still checks its config.` The line is not a finding. When `~/.balerx/policy.yaml` is missing, stderr includes `No policy set yet. Run: balerx setup`. HOOK-GAP-001 suggests `Run: balerx guard install claude-code` or `Run: balerx guard install cursor`, plus `More: https://balerxgate.com/docs/guard`. A default scan (no path) and a scan of the home directory raise it. `balerx scan .` and other project or file scans skip it unless you pass `--include-hook-gap`. An empty config is info: `Configuration file is empty`. The suggested contents follow the file: `{ "servers": {} }` for VS Code `mcp.json`, `{ "mcpServers": {} }` for Cursor, Claude, Windsurf, Cline, Roo, and Gemini JSON, and `[mcp_servers]` for Codex TOML.
 
 The risk label is not the exit code. It is CRITICAL when there is a critical finding or the score is above 75, HIGH when there are 3 or more high findings or the score is above 50, MEDIUM when any high or medium finding remains or the score is above 25, and LOW otherwise. The sample scores 14 (medium) and still exits 1, because exit codes follow the highest finding severity.
 
@@ -213,7 +251,7 @@ Flags below are the ones `balerx <command> --help` prints. `-h` and `--help` exi
 | `balerx scan --format json\|sarif\|text` | Write that report to stdout. `text` is the full report, including on a terminal. |
 | `balerx scan --fail-on <SEVERITY>` | Exit 1 at or above `critical`, `high`, `medium`, `low`, or `info`. |
 | `balerx scan --fail-on-unreadable` | Exit 1 when a config file could not be read. |
-| `balerx scan --json <FILE>` | Also write findings JSON. |
+| `balerx scan --json <FILE>` | Also write findings JSON. `device` includes `hostname`, `platform`, `os_version`, `id`, and `balerx_version`. |
 | `balerx scan --sarif <FILE>` | Also write SARIF 2.1.0, including `driver.rules` and line regions when known. |
 | `balerx scan --html <FILE>` | Also write a single-file HTML report. |
 | `balerx scan -q, --quiet` | Skip the terminal report and turn tracing off. Logs go to stderr. Color follows `NO_COLOR`, `--no-color`, and whether stdout is a terminal. |
@@ -221,8 +259,10 @@ Flags below are the ones `balerx <command> --help` prints. `-h` and `--help` exi
 | `balerx scan --exclude <PATH>` | Drop findings under this path or glob (`**/.cursor/**`). Repeat the flag for more than one path. |
 | `balerx scan --baseline <FILE>` | Hide findings listed in a JSON file: `{"ignore":[{"rule_id":"MCP-REMOTE-001","resource":".cursor/mcp.json"}]}`. `rule_id` is the rule code. The old Rust name still matches. Unmatched entries warn on stderr. |
 | `balerx scan --write-baseline <FILE>` | Write current findings as that JSON file, after `--exclude` and before `--baseline` is applied. |
+| `balerx scan --redact-device` | Replace `hostname` and `os_version` with `[REDACTED]` and clear `id` in this run's report. Alias `--no-device`. `platform` and `balerx_version` stay. |
+| `balerx scan --include-hook-gap` | Raise HOOK-GAP-001 on a project or file scan. Default and home-directory scans already raise it. |
 | `balerx doctor` | Print the version, data directory, Guard hook state, and policy path. Parses the policy file. Empty or invalid YAML exits 1. A missing file is the built-in default. Offline. Exits 0 when the data directory is usable and the policy is missing or valid. Same hook-binary check as `guard status`. |
-| `balerx completions <SHELL>` | Print a completion script for `bash`, `zsh`, `fish`, or `powershell`. |
+| `balerx completions <SHELL>` | Print a clap-generated completion script for `bash`, `zsh`, `fish`, or `powershell`. Nested subcommands and flags are included (`scan --sarif`, `guard install`). Save it in your shell's completion directory. See [docs/cli](docs/cli/README.md). |
 | `balerx version` | Print the version. `balerx --version` and `-V` do the same and stay offline. |
 | `balerx version --check` | Compare this version with the latest stable GitHub release. One request. Off unless you pass `--check`. `--json` prints the result. |
 | `balerx self-update` | Print the current version and the public install command for this OS. Windows prints the PowerShell installer saved under `$env:TEMP`. macOS and Linux print curl and sh, with the script saved by `mktemp`. It does not download or replace the binary. |
@@ -233,11 +273,14 @@ Flags below are the ones `balerx <command> --help` prints. `-h` and `--help` exi
 | `balerx diff -l, --lockfile <PATH>` | Compare against another lockfile. |
 | `balerx guard install <AGENT>` | Merge local hooks. `<AGENT>` is `claude-code` (`~/.claude/settings.json`) or `cursor` (`~/.cursor/hooks.json`). Existing hooks stay. The hook binary path is quoted: POSIX single quotes, or PowerShell `& "path"` with `$` and backtick escaped. |
 | `balerx guard uninstall <AGENT>` | Remove only Balerx hook commands for one agent. Other hooks stay. No backup is restored. |
-| `balerx uninstall` | Remove Balerx hook commands from Claude Code and Cursor. A command matches when it runs the `balerx` binary, or `balerx.exe`, with a `hook` argument. `my-balerx-webhook.sh` stays. Asks first. `--yes` skips the question. A pipe without `--yes` changes nothing. Without `--purge`, policy and logs stay. `--purge` also deletes known files only: `policy.yaml`, `policy.yaml.bak` copies, planted canary files in `~/.balerx/canaries`, `canaries.json`, and `logs/activity.jsonl`. Unknown files stay. A directory is removed only when it is empty afterward and its name is `.balerx` or `balerx`. A custom `BALERX_DATA_DIR` is never removed wholesale. Offline. |
+| `balerx uninstall` | Remove Balerx hook commands from Claude Code and Cursor. A command matches when it runs the `balerx` binary, or `balerx.exe`, with a `hook` argument. `my-balerx-webhook.sh` stays. Asks first. `--yes` skips the question. A pipe without `--yes` deletes nothing and exits 1. Without `--purge`, policy and logs stay. `--purge` also deletes known files only: `policy.yaml`, `policy.yaml.bak` copies, planted canary files in `~/.balerx/canaries`, `canaries.json`, and `logs/activity.jsonl`. Unknown files stay. A directory is removed only when it is empty afterward and its name is `.balerx` or `balerx`. A custom `BALERX_DATA_DIR` is never removed wholesale. Offline. |
 | `balerx guard status` | Show install state, `fail_open`, `timeout_ms`, and the log path. Exits non-zero when an installed hook binary is missing or not executable. PowerShell `& "..."` paths are unescaped; POSIX paths keep a backtick in the directory. |
 | `balerx hook --event-type <EVENT_TYPE>` | Read one JSON event on stdin (at most 1 MB) and print the agent's native decision (`permissionDecision` for Claude Code PreToolUse, `permission` for Cursor), including `ask`. PostToolUse records the call, exits 0, and does not emit `permissionDecision`. A larger body returns ask. An empty or unreadable policy file fails closed with ask. Agents call this. |
-| `balerx log view` | Show the local activity log. Default `--limit` is 50. |
-| `balerx log view -l, --limit <N>` | Show at most N entries. |
+| `balerx log view` | Show the local activity log. Default `--limit` is 50. The newest entries are last. The text view does not print hostname, OS user, or working directory. |
+| `balerx log view -n, -l, --limit <N>` | Show at most N entries. `-n` and `-l` are the same flag. The newest N are shown, oldest of that window first. |
+| `balerx log view --json` | Print those entries as a JSON array. Timestamps stay RFC3339. The text view uses local time to the second with a zone label. |
+| `balerx log view --json-out <FILE>` | Write those entries as JSON lines, including `metadata.machine`, `metadata.user`, `metadata.os`, and `metadata.cwd`. The log on disk stays. |
+| `balerx log view --redact-device` | In `--json` and `--json-out`, replace `machine`, `user`, and `cwd` with `[REDACTED]`. Alias `--no-device`. `os` stays. The text view already omits those fields. |
 | `balerx log view -a, --agent <AGENT>` | Keep entries whose agent field equals this string. |
 | `balerx log view -t, --event-type <TYPE>` | Keep entries whose event type equals this string. |
 | `balerx canary plant <TYPE>` | Write a fake credential file that looks realistic. The file itself does not contain any banner identifying it as fake. `<TYPE>` is `aws`, `env`, `ssh`, or `generic`. The command says the access is written to the local activity log. It does not send an alert. Refuses to overwrite an existing file unless `--force` / `-f` is passed. Symbolic links and symlinked parent directories are always refused, even with `--force`. |
@@ -249,12 +292,13 @@ Flags below are the ones `balerx <command> --help` prints. `-h` and `--help` exi
 | `balerx upload --scan <FILE>` | Upload findings JSON from `balerx scan --json`. Needs the `scan:upload` scope. |
 | `balerx upload --activity-log <FILE>` | Upload a Guard JSONL log. Tool arguments are removed first. Needs the `activity:write` scope. |
 | `balerx upload --lockfile <FILE>` | Attach lockfile drift to the scan upload. |
-| `balerx setup` | Print the Balerx Gate banner, then write `~/.balerx/policy.yaml` from a checklist. Offline. `--yes` uses the balanced preset. `--preset strict\|balanced\|minimal` selects one. Strict writes `fail_open: false` and `timeout_ms: 250`. An existing file requires `--replace`, which copies it to `policy.yaml.bak` first. |
+| `balerx setup` | Print the Balerx Gate banner, then write `~/.balerx/policy.yaml` from a checklist. Offline. The checklist includes a preset row (`strict`, `balanced`, `minimal`). `--yes` uses the balanced preset. `--preset strict\|balanced\|minimal` selects one. Strict writes `fail_open: false` and `timeout_ms: 250`. An existing file requires `--replace`, which copies it to `policy.yaml.bak` first. Esc, Ctrl-C, or Ctrl-D cancels and restores the cursor. |
 | `balerx policy init` | Same as `balerx setup`. |
 | `balerx policy show` | Print the active policy. A missing file prints the built-in policy. |
-| `balerx policy edit` | Open the checklist pre-filled from the current file. Keeps `global.fail_open` and `timeout_ms`. |
+| `balerx policy edit` | Open the checklist pre-filled from the current file, including the preset row. Keeps `global.fail_open` and `timeout_ms`. Cancel prints edit-specific text, not the setup `--yes` / `--replace` message. |
 | `balerx policy pull --api-url <URL>` | Download the organization policy. Requires `BALERX_API_KEY` or `--api-key -` from stdin. Needs the `policy:read` scope. |
 | `balerx policy pull --output <PATH>` | Write the policy somewhere other than `~/.balerx/policy.yaml`. |
+| `balerx policy pull --raw` | Write the server YAML bytes without re-serializing. Invalid YAML is still rejected. |
 | `balerx upload --allow-insecure` | Allow plain `http://` to a non-loopback host. Loopback HTTP is already allowed. Sends the ingest key in the clear. |
 | `balerx policy pull --allow-insecure` | Same HTTP override for policy pull. |
 
@@ -318,7 +362,7 @@ The scanner is free on every plan. Hosted limits are on [balerxgate.com/pricing]
 
 ## CI
 
-Use the composite action. It downloads a prebuilt release, checks `SHA256SUMS`, runs `balerx scan --quiet`, and uploads SARIF. The scan step records the exit code so the upload still runs when `--fail-on` exits 1. Code scanning must be enabled on the repository. The workflow needs `security-events: write`.
+Use the composite action. It downloads a pinned prebuilt release, checks `SHA256SUMS`, verifies the Sigstore bundle when `verify` is true, runs `balerx scan --quiet`, and uploads SARIF. The scan step records the exit code so the upload still runs when `--fail-on` exits 1. Code scanning must be enabled on the repository. The workflow needs `security-events: write`. Pin the action with a version tag such as `@v0.2.1`. Do not use `@main`.
 
 ```yaml
 name: Balerx Gate
@@ -336,15 +380,20 @@ jobs:
       - name: Check out the project
         uses: actions/checkout@v4
 
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        with:
+          cosign-release: v3.1.4
+
       - name: Scan
-        uses: wrjewski/balerx/.github/actions/scan@main
+        uses: wrjewski/balerx/.github/actions/scan@v0.2.1
         with:
           path: .
           fail-on: high
           sarif-file: balerx.sarif
 ```
 
-`version` pins a release (`0.2.1`). Leave it empty to use the latest release. The action lives at `.github/actions/scan` in this repository.
+`version` defaults to `0.2.1`. Pass another `X.Y.Z` to pin a different CLI release, or leave it empty to use the latest release. `verify` defaults to `true`: the job fails if `cosign` is missing or signature verification fails. Set `verify: false` to skip the signature check. Checksums still run. `repo` defaults to `wrjewski/balerx`. The action lives at `.github/actions/scan` in this repository.
 
 ## Agents and rules
 
@@ -389,7 +438,7 @@ jobs:
 | `AGENT-AUTONOMY-002` | high | Claude `bypassPermissions`, `acceptEdits`, `Bash`, `Bash(rm:*)`, `Bash(curl:*)`, `Bash(sudo:*)`, `*`, `skipDangerousModePermissionPrompt`, or `enableAllProjectMcpServers`, or Codex `sandbox_mode` `danger-full-access` |
 | `TOOL-POISON-001` | critical, high, or medium | hidden instruction text in the scan directory |
 | `TOOL-POISON-002` | critical, high, or medium | a "Data Exfiltration" instruction pattern |
-| `HOOK-GAP-001` | medium | Claude Code or Cursor has a config file and no Balerx hook command in it |
+| `HOOK-GAP-001` | medium | Claude Code or Cursor has a config file and no Balerx hook command in it. Raised on a default or home-directory scan. A project or file scan skips it unless `--include-hook-gap` is set |
 | `CONFIG-001` | info or high | an empty, whitespace-only, or BOM-only file is info. Invalid JSON or TOML is high and includes the parser line and column |
 | `CONFIG-002` | info | a config file could not be read. The scan is not clean. Terminal, JSON, and SARIF include the skipped count |
 
@@ -413,7 +462,7 @@ Guard's built-in policy, used when `~/.balerx/policy.yaml` is missing:
 
 `--exclude` drops findings under a path or glob. `--baseline` hides findings listed in a JSON file (`rule_id` plus `resource`). `--write-baseline` writes that file. Agent config files are still read.
 
-Guard policy is `~/.balerx/policy.yaml`. `balerx policy pull` replaces it. Invalid YAML is rejected and the previous file is left in place. The document shape is in [docs/cli/policy.md](docs/cli/policy.md).
+Guard policy is `~/.balerx/policy.yaml`. `balerx policy pull` replaces it. The default pull re-serializes the YAML. `--raw` writes the server bytes unchanged. Invalid YAML is rejected and the previous file is left in place. The document shape is in [docs/cli/policy.md](docs/cli/policy.md).
 
 The activity log is `activity.jsonl` under the OS local data directory:
 
@@ -439,7 +488,11 @@ The activity log is `activity.jsonl` under the OS local data directory:
 
 **`Access to the path ... is denied`.** `Invoke-WebRequest -OutFile install.ps1` writes into the current directory. An elevated PowerShell often starts in `C:\Windows\System32`, which is not writable, so the download fails with `UnauthorizedAccessException` and `.\install.ps1` is never created. Use `irm -UseBasicParsing https://balerxgate.com/install.ps1 | iex`, or the `$env:TEMP` command above.
 
-**`install.sh` says there is no release.** The checksum download failed. Build from source with the `cargo install` command above.
+**`install.sh` could not download a release.** A missing tag prints HTTP 404. A network failure prints a download error. A checksum mismatch or a missing checksum line prints a checksum error. The script stops. Build from source with the `cargo install` command above when you need a binary without that GitHub Release.
+
+**`install.sh` says this machine needs glibc 2.38 or that it uses musl.** Prebuilt Linux binaries are GNU and need glibc 2.38+. Ubuntu 22.04, Debian 12, RHEL / Rocky / AlmaLinux 9, Amazon Linux 2023, and Alpine cannot run them. Use Ubuntu 24.04+, Debian 13+, or Fedora 39+, or build from source.
+
+**`BALERX_RELEASE_BASE_URL` is set.** The installer ignores it and still downloads from `https://github.com/wrjewski/balerx/releases/`. There is no supported way to retarget the public installer.
 
 **Hooks did not fire.** `balerx guard install claude-code` merges `hooks.PreToolUse` and `hooks.PostToolUse` into `~/.claude/settings.json`. `balerx guard install cursor` merges `beforeShellExecution`, `beforeMCPExecution`, and `beforeReadFile` into `~/.cursor/hooks.json` and keeps `"version": 1`. Run `balerx guard status`, then re-open the agent.
 
@@ -451,7 +504,7 @@ balerx uninstall --yes
 balerx uninstall --purge --yes
 ```
 
-`balerx uninstall` removes Balerx hook commands from Claude Code (`~/.claude/settings.json` and a project `.claude/settings.json`) and Cursor (`~/.cursor/hooks.json`). A command matches when it contains `balerx` and `hook` and it runs the `balerx` binary, or `balerx.exe`, with a separate `hook` argument. `my-balerx-webhook.sh` stays. Empty hook lists left behind are removed. The command prints every path, then asks. `--yes` skips the question. A pipe without `--yes` changes nothing and prints `Run: balerx uninstall --yes`.
+`balerx uninstall` removes Balerx hook commands from Claude Code (`~/.claude/settings.json` and a project `.claude/settings.json`) and Cursor (`~/.cursor/hooks.json`). A command matches when it contains `balerx` and `hook` and it runs the `balerx` binary, or `balerx.exe`, with a separate `hook` argument. `my-balerx-webhook.sh` stays. Empty hook lists left behind are removed. The command prints every path, then asks. `--yes` skips the question. A pipe without `--yes` deletes nothing, exits 1, and prints `Run: balerx uninstall --yes`. When `--purge` was passed, that hint is `Run: balerx uninstall --purge --yes`.
 
 Without `--purge`, `~/.balerx` and the activity log stay. The command says `Policy and logs stay. Pass --purge to delete them.` `--purge` deletes known files only: `policy.yaml`, `policy.yaml.bak` copies, planted canary files in `~/.balerx/canaries`, `canaries.json`, and `logs/activity.jsonl`. Unknown files stay, and the command lists them. A directory is removed only when it is empty afterward and its name is `.balerx` or `balerx`. A custom `BALERX_DATA_DIR` is never removed wholesale. Purge does nothing and exits nonzero when the home directory or the data directory is not an absolute path. Symlinks are left in place. The data directory is `~/.local/share/balerx` on Linux, `~/Library/Application Support/balerx` on macOS, and `%LOCALAPPDATA%\balerx` on Windows, unless `BALERX_DATA_DIR` is set.
 

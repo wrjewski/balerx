@@ -1,18 +1,22 @@
 //! `balerx setup` writes `~/.balerx/policy.yaml` without using the network.
 
+mod prompt;
+
 use anyhow::{Context, Result};
 use balerx_core::guard::{AgentType, HookInstaller};
 use balerx_core::policy::{Condition, Policy, PolicyAction};
 use balerx_core::policy_setup::{
-    self, choices_from_policy, policy_from_choices, policy_from_preset, preset_choices, to_yaml,
-    ChecklistItem, ItemChoice, SetupPreset,
+    self, apply_preset_global, choices_from_policy, policy_from_choices, policy_from_preset,
+    preset_choices, to_yaml, SetupPreset,
 };
 use clap::{Args, ValueEnum};
-use dialoguer::theme::{ColorfulTheme, SimpleTheme};
-use dialoguer::{Confirm, MultiSelect};
 use std::fs;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
+
+use prompt::{
+    cancel_message, prompt_checklist, prompt_confirm, Outcome, EXISTING_POLICY_BLOCKED_HINT,
+};
 
 pub const POLICY_HINT: &str = "No policy set yet. Run: balerx setup";
 
@@ -67,12 +71,19 @@ pub fn run(args: &SetupArgs, no_color: bool, mode: Mode) -> Result<()> {
             "No terminal attached. Run balerx policy edit --preset balanced, or open a terminal."
         );
     }
-    if path.is_file() && !may_replace(args, mode, tty, no_color)? {
-        eprintln!("A policy already exists at {}.", path.display());
-        eprintln!(
-            "--yes and --preset do not replace it. --replace is required to copy the file to policy.yaml.bak and write a new one."
-        );
-        std::process::exit(1);
+    if path.is_file() {
+        match replace_gate(args, mode, tty, no_color)? {
+            ReplaceGate::Allow => {}
+            ReplaceGate::Cancelled => {
+                println!("{}", cancel_message(mode));
+                return Ok(());
+            }
+            ReplaceGate::RefuseExisting => {
+                eprintln!("A policy already exists at {}.", path.display());
+                eprintln!("{EXISTING_POLICY_BLOCKED_HINT}");
+                std::process::exit(1);
+            }
+        }
     }
 
     let existing = if path.is_file() {
@@ -93,27 +104,11 @@ pub fn run(args: &SetupArgs, no_color: bool, mode: Mode) -> Result<()> {
             None
         };
         policy_from_preset(preset.unwrap_or(SetupPreset::Balanced), preserve)
+    } else if let Some(policy) = interactive_policy(existing.as_ref(), mode, no_color)? {
+        policy
     } else {
-        let choices = match (&existing, mode) {
-            (Some(policy), Mode::Edit) => choices_from_policy(policy),
-            _ => preset_choices(SetupPreset::Balanced),
-        };
-        let Some(selected) = prompt_checklist(&choices, no_color)? else {
-            println!("Setup cancelled. No policy was written.");
-            return Ok(());
-        };
-        let mut chosen = choices;
-        for (index, on) in selected.into_iter().enumerate() {
-            if let Some(choice) = chosen.get_mut(index) {
-                choice.enabled = on;
-            }
-        }
-        let preserve = if mode == Mode::Edit {
-            existing.as_ref()
-        } else {
-            None
-        };
-        policy_from_choices(&chosen, preserve)
+        println!("{}", cancel_message(mode));
+        return Ok(());
     };
 
     if path.is_file() {
@@ -142,18 +137,59 @@ pub fn run(args: &SetupArgs, no_color: bool, mode: Mode) -> Result<()> {
     offer_hooks(tty && !explicit, no_color)
 }
 
-fn may_replace(args: &SetupArgs, mode: Mode, tty: bool, no_color: bool) -> Result<bool> {
-    if args.replace || (mode == Mode::Edit && (args.yes || args.preset.is_some())) {
-        return Ok(true);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplaceGate {
+    Allow,
+    RefuseExisting,
+    Cancelled,
+}
+
+/// `Some(true)` writes, `Some(false)` is the existing-file error, `None` asks.
+#[must_use]
+pub fn replace_without_prompt(args: &SetupArgs, mode: Mode, tty: bool) -> Option<bool> {
+    if args.replace || mode == Mode::Edit {
+        return Some(true);
     }
     if !tty || args.yes || args.preset.is_some() {
-        return Ok(false);
+        return Some(false);
     }
-    confirm(
-        "A policy already exists. Copy it to policy.yaml.bak and replace it?",
-        false,
-        no_color,
-    )
+    None
+}
+
+fn replace_gate(args: &SetupArgs, mode: Mode, tty: bool, no_color: bool) -> Result<ReplaceGate> {
+    match replace_without_prompt(args, mode, tty) {
+        Some(true) => Ok(ReplaceGate::Allow),
+        Some(false) => Ok(ReplaceGate::RefuseExisting),
+        None => match prompt_confirm(
+            "A policy already exists. Copy it to policy.yaml.bak and replace it?",
+            false,
+            no_color,
+        )? {
+            Outcome::Value(true) => Ok(ReplaceGate::Allow),
+            Outcome::Value(false) => Ok(ReplaceGate::RefuseExisting),
+            Outcome::Cancelled => Ok(ReplaceGate::Cancelled),
+        },
+    }
+}
+
+fn interactive_policy(
+    existing: Option<&Policy>,
+    mode: Mode,
+    no_color: bool,
+) -> Result<Option<Policy>> {
+    let (choices, include_current) = match (existing, mode) {
+        (Some(policy), Mode::Edit) => (choices_from_policy(policy), true),
+        _ => (preset_choices(SetupPreset::Balanced), false),
+    };
+    let Outcome::Value(selected) = prompt_checklist(choices, include_current, no_color)? else {
+        return Ok(None);
+    };
+    let preserve = if mode == Mode::Edit { existing } else { None };
+    let mut policy = policy_from_choices(&selected.choices, preserve);
+    if mode == Mode::Create {
+        policy.global = apply_preset_global(selected.global_preset);
+    }
+    Ok(Some(policy))
 }
 
 pub fn show() -> Result<()> {
@@ -215,52 +251,6 @@ fn condition_line(condition: &Condition) -> String {
     }
 }
 
-fn prompt_checklist(choices: &[ItemChoice], no_color: bool) -> Result<Option<Vec<bool>>> {
-    let items = policy_setup::checklist();
-    let labels: Vec<String> = items.iter().map(item_label).collect();
-    let defaults: Vec<bool> = choices.iter().map(|choice| choice.enabled).collect();
-    let picked = if no_color {
-        MultiSelect::with_theme(&SimpleTheme)
-            .with_prompt("Guard policy. Space toggles a rule. Enter confirms.")
-            .items(&labels)
-            .defaults(&defaults)
-            .interact_opt()?
-    } else {
-        MultiSelect::with_theme(&ColorfulTheme::default())
-            .with_prompt("Guard policy. Space toggles a rule. Enter confirms.")
-            .items(&labels)
-            .defaults(&defaults)
-            .interact_opt()?
-    };
-    let Some(indexes) = picked else {
-        return Ok(None);
-    };
-    Ok(Some(
-        (0..items.len())
-            .map(|index| indexes.contains(&index))
-            .collect(),
-    ))
-}
-
-fn item_label(item: &ChecklistItem) -> String {
-    format!("{}: {}", item.title, item.detail)
-}
-
-fn confirm(prompt: &str, default: bool, no_color: bool) -> Result<bool> {
-    let answer = if no_color {
-        Confirm::with_theme(&SimpleTheme)
-            .with_prompt(prompt)
-            .default(default)
-            .interact()?
-    } else {
-        Confirm::with_theme(&ColorfulTheme::default())
-            .with_prompt(prompt)
-            .default(default)
-            .interact()?
-    };
-    Ok(answer)
-}
-
 fn offer_hooks(interactive: bool, no_color: bool) -> Result<()> {
     let installer = HookInstaller::new();
     let needed = agents_needing_hooks(&installer);
@@ -274,12 +264,16 @@ fn offer_hooks(interactive: bool, no_color: bool) -> Result<()> {
             println!("Run: balerx guard install {id}");
             continue;
         }
-        if confirm(&format!("Install Guard hooks for {name}?"), false, no_color)? {
-            let written = installer.install(agent)?;
-            println!("Installed Guard hooks for {name}");
-            for path in &written {
-                println!("  {}", path.display());
+        let prompt = format!("Install Guard hooks for {name}?");
+        match prompt_confirm(&prompt, false, no_color)? {
+            Outcome::Value(true) => {
+                let written = installer.install(agent)?;
+                println!("Installed Guard hooks for {name}");
+                for path in &written {
+                    println!("  {}", path.display());
+                }
             }
+            Outcome::Value(false) | Outcome::Cancelled => {}
         }
     }
     Ok(())
@@ -345,4 +339,60 @@ fn backup_policy(path: &Path) -> Result<PathBuf> {
     }
     fs::copy(path, &dest).with_context(|| format!("Failed to copy {}", path.display()))?;
     Ok(dest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(yes: bool, preset: Option<CliPreset>, replace: bool) -> SetupArgs {
+        SetupArgs {
+            preset,
+            yes,
+            replace,
+        }
+    }
+
+    #[test]
+    fn policy_edit_never_uses_the_setup_replace_error() {
+        assert_eq!(
+            replace_without_prompt(&args(false, None, false), Mode::Edit, true),
+            Some(true)
+        );
+        assert_eq!(
+            replace_without_prompt(&args(false, None, false), Mode::Edit, false),
+            Some(true)
+        );
+        assert_ne!(cancel_message(Mode::Edit), EXISTING_POLICY_BLOCKED_HINT);
+        assert!(!cancel_message(Mode::Edit).contains("--yes"));
+        assert!(!cancel_message(Mode::Edit).contains("--replace"));
+    }
+
+    #[test]
+    fn setup_keeps_the_replace_gate_for_yes_and_preset() {
+        assert_eq!(
+            replace_without_prompt(&args(true, None, false), Mode::Create, true),
+            Some(false)
+        );
+        assert_eq!(
+            replace_without_prompt(
+                &args(false, Some(CliPreset::Strict), false),
+                Mode::Create,
+                true
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            replace_without_prompt(&args(false, None, true), Mode::Create, true),
+            Some(true)
+        );
+        assert_eq!(
+            replace_without_prompt(&args(false, None, false), Mode::Create, false),
+            Some(false)
+        );
+        assert_eq!(
+            replace_without_prompt(&args(false, None, false), Mode::Create, true),
+            None
+        );
+    }
 }

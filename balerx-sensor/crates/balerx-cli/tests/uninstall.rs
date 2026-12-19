@@ -89,6 +89,13 @@ fn text(output: &std::process::Output) -> (String, String) {
     )
 }
 
+fn assert_hooks_and_state_untouched(home: &Path, data: &Path) {
+    let claude = fs::read_to_string(home.join(".claude").join("settings.json")).expect("read");
+    assert!(claude.contains("balerx hook"));
+    assert!(home.join(".balerx").join("policy.yaml").is_file());
+    assert!(data.join("logs").join("activity.jsonl").is_file());
+}
+
 #[test]
 fn without_yes_on_a_pipe_removes_nothing() {
     let home = temp_dir("home");
@@ -104,7 +111,7 @@ fn without_yes_on_a_pipe_removes_nothing() {
         &["uninstall"],
     );
     let (stdout, stderr) = text(&output);
-    assert!(output.status.success(), "{stdout}\n{stderr}");
+    assert_eq!(output.status.code(), Some(1), "{stdout}\n{stderr}");
     assert!(stdout.contains("Will remove:"));
     assert!(stdout.contains("Balerx hook commands in"));
     assert!(stdout.contains("Will keep:"));
@@ -113,24 +120,31 @@ fn without_yes_on_a_pipe_removes_nothing() {
     assert!(stdout.contains("Policy and logs stay. Pass --purge to delete them."));
     assert!(stdout.contains("No terminal attached. Nothing was removed."));
     assert!(stdout.contains("Run: balerx uninstall --yes"));
-    assert!(stdout.contains("Run: balerx uninstall --purge --yes"));
-    let claude = fs::read_to_string(home.join(".claude").join("settings.json")).expect("read");
-    assert!(claude.contains("balerx hook"));
-    assert!(home.join(".balerx").join("policy.yaml").is_file());
-    assert!(data.join("logs").join("activity.jsonl").is_file());
+    assert!(!stdout.contains("Run: balerx uninstall --purge --yes"));
+    assert_hooks_and_state_untouched(&home, &data);
+}
 
-    let purge = run(
+#[test]
+fn purge_without_yes_on_a_pipe_removes_nothing() {
+    let home = temp_dir("home");
+    let work = temp_dir("work");
+    let data = temp_dir("data");
+    write_hooks(&home, &work);
+    write_state(&home, &data);
+    let output = run(
         &home,
         &work,
         &data,
         Path::new(env!("CARGO_BIN_EXE_balerx")),
         &["uninstall", "--purge"],
     );
-    let (purge_out, purge_err) = text(&purge);
-    assert!(purge.status.success(), "{purge_out}\n{purge_err}");
-    assert!(purge_out.contains("No terminal attached. Nothing was removed."));
-    assert!(home.join(".balerx").join("policy.yaml").is_file());
-    assert!(data.join("logs").join("activity.jsonl").is_file());
+    let (stdout, stderr) = text(&output);
+    assert_eq!(output.status.code(), Some(1), "{stdout}\n{stderr}");
+    assert!(stdout.contains("Will remove:"));
+    assert!(stdout.contains("No terminal attached. Nothing was removed."));
+    assert!(stdout.contains("Run: balerx uninstall --purge --yes"));
+    assert!(!stdout.contains("Run: balerx uninstall --yes"));
+    assert_hooks_and_state_untouched(&home, &data);
 }
 
 #[test]

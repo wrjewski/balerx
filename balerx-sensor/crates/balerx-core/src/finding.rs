@@ -8,6 +8,9 @@ use crate::redaction::redact_evidence_value;
 use crate::rules::RuleId;
 use std::path::Path;
 
+/// Replacement written over hostname, OS version, and other device identity.
+pub const REDACTED_DEVICE_VALUE: &str = "[REDACTED]";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanResult {
     pub schema_version: String,
@@ -126,6 +129,13 @@ impl ScanResult {
             agents: Vec::new(),
             findings: Vec::new(),
         }
+    }
+
+    /// Replace hostname, OS version, and device id. Platform and scanner version stay.
+    pub fn redact_device(&mut self) {
+        self.device.id = None;
+        self.device.hostname = REDACTED_DEVICE_VALUE.to_string();
+        self.device.os_version = REDACTED_DEVICE_VALUE.to_string();
     }
 
     pub fn add_agent(&mut self, agent: Agent) {
@@ -468,5 +478,25 @@ mod tests {
         assert_eq!(result.summary.findings_count, 1);
         assert_eq!(result.findings.len(), 1);
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn redact_device_clears_hostname_os_version_and_id() {
+        let mut result = ScanResult::new();
+        result.device.id = Some("device-synth".to_string());
+        result.device.hostname = "synth-host".to_string();
+        result.device.os_version = "SynthOS 1.2".to_string();
+        result.device.platform = "linux".to_string();
+        let version = result.device.balerx_version.clone();
+        result.redact_device();
+        assert_eq!(result.device.hostname, REDACTED_DEVICE_VALUE);
+        assert_eq!(result.device.os_version, REDACTED_DEVICE_VALUE);
+        assert!(result.device.id.is_none());
+        assert_eq!(result.device.platform, "linux");
+        assert_eq!(result.device.balerx_version, version);
+        let json = serde_json::to_string(&result).expect("json");
+        assert!(!json.contains("synth-host"), "{json}");
+        assert!(!json.contains("SynthOS"), "{json}");
+        assert!(!json.contains("device-synth"), "{json}");
     }
 }

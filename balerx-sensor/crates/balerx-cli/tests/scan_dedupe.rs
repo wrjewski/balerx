@@ -309,3 +309,78 @@ fn github_action_scan_passes_quiet() {
         "{action}"
     );
 }
+
+#[test]
+fn github_action_fails_closed_on_verify_and_pins_release() {
+    let surface = common::public_surface_root();
+    let action = fs::read_to_string(surface.join(".github/actions/scan/action.yml"))
+        .expect("scan action.yml");
+    assert!(
+        action.contains("default: '0.2.1'"),
+        "CLI release default must be pinned:\n{action}"
+    );
+    assert!(
+        action.contains("default: wrjewski/balerx"),
+        "repo input must default to the public scanner repo:\n{action}"
+    );
+    assert!(
+        action.contains("default: 'true'"),
+        "verify must default to true:\n{action}"
+    );
+    assert!(
+        action.contains(
+            "verify is true, but cosign is not installed. Install cosign or set verify: false."
+        ),
+        "{action}"
+    );
+    assert!(
+        action.contains(r"if: always() && steps.scan.outputs.exit_code != ''"),
+        "SARIF upload must wait for a scan exit code:\n{action}"
+    );
+    assert!(
+        !action.contains("if: always()\n"),
+        "unconditional if: always() would upload after install failure:\n{action}"
+    );
+    assert!(
+        action.contains("if: steps.scan.outputs.exit_code == '1'"),
+        "{action}"
+    );
+    assert!(
+        action.contains("${{ github.action_path }}/../../../install.sh"),
+        "{action}"
+    );
+
+    let readme = fs::read_to_string(surface.join(".github/actions/scan/README.md"))
+        .expect("scan action README");
+    assert!(
+        readme.contains("wrjewski/balerx/.github/actions/scan@v0.2.1"),
+        "{readme}"
+    );
+    assert!(
+        !readme.contains("scan@main"),
+        "action README must not recommend @main:\n{readme}"
+    );
+
+    let public_readme = fs::read_to_string(surface.join("README.md")).expect("public README");
+    assert!(
+        public_readme.contains("wrjewski/balerx/.github/actions/scan@v0.2.1"),
+        "{public_readme}"
+    );
+    assert!(
+        !public_readme.contains("scan@main"),
+        "root README must not recommend @main:\n{public_readme}"
+    );
+
+    if let Some(docs) = common::hosted_content_docs(&common::scanner_repo_root()) {
+        let hosted = fs::read_to_string(docs.join("scan/github-action.md"))
+            .expect("hosted GitHub Action docs");
+        assert!(
+            hosted.contains("wrjewski/balerx/.github/actions/scan@v0.2.1"),
+            "{hosted}"
+        );
+        assert!(
+            !hosted.contains("scan@main"),
+            "hosted docs must not recommend @main:\n{hosted}"
+        );
+    }
+}

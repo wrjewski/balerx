@@ -4,7 +4,15 @@ inputs:
   version:
     description: Release version without a leading v, for example 0.2.1. Empty uses the latest release.
     required: false
-    default: ''
+    default: '0.2.1'
+  repo:
+    description: GitHub repository that publishes balerx releases, owner/name.
+    required: false
+    default: wrjewski/balerx
+  verify:
+    description: Require cosign verification of SHA256SUMS. Fails when cosign is missing or verification fails.
+    required: false
+    default: 'true'
   path:
     description: Directory or file to scan.
     required: false
@@ -24,10 +32,34 @@ runs:
       shell: bash
       env:
         BALERX_VERSION: ${{ inputs.version }}
+        BALERX_REPO_INPUT: ${{ inputs.repo }}
+        VERIFY: ${{ inputs.verify }}
       run: |
         set -euo pipefail
+        case "$VERIFY" in
+          true | TRUE | True) require_verify=1 ;;
+          false | FALSE | False) require_verify=0 ;;
+          *)
+            echo "verify must be true or false." >&2
+            exit 1
+            ;;
+        esac
+        if [ "$require_verify" -eq 1 ] && ! command -v cosign >/dev/null 2>&1; then
+          echo "verify is true, but cosign is not installed. Install cosign or set verify: false." >&2
+          exit 1
+        fi
+        printf '%s' "$BALERX_REPO_INPUT" | grep -Eq '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$' || {
+          echo "repo must be owner/name." >&2
+          exit 1
+        }
+        install_sh="${{ github.action_path }}/../../../install.sh"
+        if [ ! -f "$install_sh" ]; then
+          echo "install.sh was not found next to the scan action." >&2
+          exit 1
+        fi
         # shellcheck disable=SC1091
-        BALERX_INSTALL_LIB=1 . "${GITHUB_WORKSPACE}/install.sh"
+        BALERX_INSTALL_LIB=1 . "$install_sh"
+        BALERX_PUBLIC_REPO=$BALERX_REPO_INPUT
         if [ -n "${BALERX_VERSION}" ]; then
           if ! balerx_version_ok "$BALERX_VERSION"; then
             echo "version must be a release version like 1.2.3 or v1.2.3." >&2
@@ -54,10 +86,12 @@ runs:
           echo "Checksum verification failed for ${asset}." >&2
           exit 1
         fi
-        (
-          cd "$work"
-          balerx_verify_signature "$base" "$asset" "$tag"
-        )
+        if [ "$require_verify" -eq 1 ]; then
+          (
+            cd "$work"
+            balerx_verify_signature "$base" "$asset" "$tag"
+          )
+        fi
         stage=$(mktemp -d "${work}/extract.XXXXXX")
         balerx_extract_archive "${work}/${asset}" "$stage"
         case "$asset" in
@@ -99,19 +133,19 @@ runs:
         fi
 
     - name: Upload SARIF
-      if: always()
+      if: always() && steps.scan.outputs.exit_code != ''
       uses: github/codeql-action/upload-sarif@4bfa242aa49c5f7c6770b98670d354a7dfac05f8 # v3.39.1
       with:
         sarif_file: ${{ inputs.sarif-file }}
 
     - name: Apply fail-on
-      if: always() && steps.scan.outputs.exit_code != '0'
+      if: steps.scan.outputs.exit_code == '1'
       shell: bash
       env:
         BALERX_SCAN_EXIT: ${{ steps.scan.outputs.exit_code }}
       run: |
         set -euo pipefail
         case "$BALERX_SCAN_EXIT" in
-          1|2) exit "$BALERX_SCAN_EXIT" ;;
+          1) exit 1 ;;
           *) echo "unexpected scan exit code" >&2; exit 1 ;;
         esac

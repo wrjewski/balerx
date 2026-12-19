@@ -1251,6 +1251,89 @@ mod tests {
         assert_eq!(decision.matched_rule.as_deref(), Some("deny_env_dot_files"));
     }
 
+    fn env_file_policy(pattern: &str) -> Policy {
+        Policy::from_yaml_str(&format!(
+            r#"
+version: "1.0.0"
+rules:
+  - id: deny_env
+    description: test
+    enabled: true
+    action: deny
+    conditions:
+      - type: path_pattern
+        pattern: "{pattern}"
+"#
+        ))
+        .expect("policy")
+    }
+
+    fn read_action(policy: &Policy, resource: &str) -> PolicyAction {
+        policy
+            .evaluate(&HookEvent {
+                event_type: HookEventType::FileRead,
+                agent: "cursor".to_string(),
+                resource: Some(resource.to_string()),
+                command: None,
+                mcp_server: None,
+                tool_name: None,
+                metadata: HashMap::new(),
+            })
+            .action
+    }
+
+    #[test]
+    fn env_globs_match_secret_env_names_only() {
+        let exact = env_file_policy("**/.env");
+        let dotted = env_file_policy("**/.env.*");
+        let leftover = env_file_policy("**/.env*");
+        let env = "/home/user/project/.env";
+        let local = "/home/user/project/.env.local";
+        let notes = "/home/user/project/.environment-notes.md";
+        let example = "/home/user/project/.env.example";
+
+        assert_eq!(read_action(&exact, env), PolicyAction::Deny);
+        assert_eq!(read_action(&exact, local), PolicyAction::Allow);
+        assert_eq!(read_action(&exact, notes), PolicyAction::Allow);
+        assert_eq!(read_action(&exact, example), PolicyAction::Allow);
+
+        assert_eq!(read_action(&dotted, env), PolicyAction::Allow);
+        assert_eq!(read_action(&dotted, local), PolicyAction::Deny);
+        assert_eq!(read_action(&dotted, notes), PolicyAction::Allow);
+        assert_eq!(read_action(&dotted, example), PolicyAction::Allow);
+
+        assert_eq!(read_action(&leftover, env), PolicyAction::Deny);
+        assert_eq!(read_action(&leftover, local), PolicyAction::Deny);
+        assert_eq!(read_action(&leftover, notes), PolicyAction::Allow);
+        assert_eq!(read_action(&leftover, example), PolicyAction::Allow);
+
+        let published = Policy::from_yaml_str(
+            r#"
+version: "1.0.0"
+rules:
+  - id: deny_env_files
+    description: Deny reading .env files
+    enabled: true
+    action: deny
+    conditions:
+      - type: path_pattern
+        pattern: "**/.env"
+  - id: deny_env_dot_files
+    description: Deny reading .env.* files
+    enabled: true
+    action: deny
+    conditions:
+      - type: path_pattern
+        pattern: "**/.env.*"
+"#,
+        )
+        .expect("published default env rules");
+        assert_eq!(read_action(&published, env), PolicyAction::Deny);
+        assert_eq!(read_action(&published, local), PolicyAction::Deny);
+        assert_eq!(read_action(&published, notes), PolicyAction::Allow);
+        assert_eq!(read_action(&published, example), PolicyAction::Allow);
+    }
+
     #[test]
     fn empty_yaml_is_rejected() {
         for yaml in [

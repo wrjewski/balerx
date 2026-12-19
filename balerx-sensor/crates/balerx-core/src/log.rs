@@ -79,30 +79,21 @@ impl ActivityLog {
         Ok(())
     }
 
-    /// Reads the most recent events from the log.
+    /// Reads the newest events from the log.
+    ///
+    /// Results are chronological: the newest entry is last. Selection uses the
+    /// timestamp, so a later line with an older timestamp does not hide a newer one.
     ///
     /// # Errors
     ///
     /// Returns an error if the log file cannot be read.
     pub fn read_recent(&self, limit: usize) -> Result<Vec<ActivityEvent>> {
-        if !self.log_path.exists() {
-            return Ok(Vec::new());
-        }
-
-        let content = std::fs::read_to_string(&self.log_path)?;
-        let mut events: Vec<ActivityEvent> = content
-            .lines()
-            .filter_map(|line| serde_json::from_str(line).ok())
-            .collect();
-
-        events.reverse();
-        events.truncate(limit);
-        events.reverse();
-
-        Ok(events)
+        self.filter(None, None, limit)
     }
 
-    /// Filters events by agent and/or event type.
+    /// Filters events by agent and/or event type, then keeps the newest `limit`.
+    ///
+    /// Results are chronological: the newest entry is last.
     ///
     /// # Errors
     ///
@@ -126,11 +117,70 @@ impl ActivityLog {
                 let type_match = event_type.is_none_or(|t| event.event_type == t);
                 agent_match && type_match
             })
-            .take(limit)
             .collect();
 
-        Ok(events)
+        Ok(take_newest(events, limit))
     }
+}
+
+/// Keeps the newest `limit` events and returns them oldest-first.
+fn take_newest(events: Vec<ActivityEvent>, limit: usize) -> Vec<ActivityEvent> {
+    if limit == 0 || events.is_empty() {
+        return Vec::new();
+    }
+
+    let mut indexed: Vec<(usize, ActivityEvent)> = events.into_iter().enumerate().collect();
+    indexed.sort_by(|left, right| {
+        event_time_key(&left.1.timestamp)
+            .cmp(&event_time_key(&right.1.timestamp))
+            .then(left.0.cmp(&right.0))
+    });
+    let start = indexed.len().saturating_sub(limit);
+    indexed
+        .split_off(start)
+        .into_iter()
+        .map(|(_, event)| event)
+        .collect()
+}
+
+/// Parsed RFC3339 instants sort by time. A value that does not parse sorts first.
+fn event_time_key(timestamp: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(timestamp)
+        .ok()
+        .map(|parsed| parsed.with_timezone(&chrono::Utc))
+}
+
+/// Local clock time for a stored activity timestamp.
+///
+/// The text view uses this. Fractional seconds are omitted. The label is the
+/// local zone name when the platform provides one, otherwise `UTC` for a zero
+/// offset or the numeric offset. `--json` keeps the original RFC3339 string.
+/// A value that is not RFC3339 is returned unchanged.
+#[must_use]
+pub fn format_activity_timestamp(timestamp: &str) -> String {
+    let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(timestamp) else {
+        return timestamp.to_string();
+    };
+    let local = parsed.with_timezone(&chrono::Local);
+    let clock = local.format("%Y-%m-%d %H:%M:%S");
+    let zone = local.format("%Z").to_string();
+    let offset = local.format("%:z").to_string();
+    if zone_label_is_name(&zone, &offset) {
+        format!("{clock} {zone}")
+    } else if offset == "+00:00" || offset == "-00:00" {
+        format!("{clock} UTC")
+    } else {
+        format!("{clock} {offset}")
+    }
+}
+
+fn zone_label_is_name(zone: &str, offset: &str) -> bool {
+    if zone.is_empty() || zone == offset {
+        return false;
+    }
+    !zone
+        .chars()
+        .all(|ch| ch.is_ascii_digit() || matches!(ch, '+' | '-' | ':'))
 }
 
 impl ActivityEvent {
@@ -176,6 +226,55 @@ impl ActivityEvent {
         self.tool_args = Some(args);
         self
     }
+}
+
+const DEVICE_METADATA_KEYS: &[&str] = &[
+    "machine",
+    "hostname",
+    "user",
+    "username",
+    "cwd",
+    "working_directory",
+    "workingDirectory",
+];
+
+/// Replace hostname, OS user, and working directory in activity metadata.
+///
+/// OS family (`os`) and other keys stay. Missing keys are not inserted.
+pub fn redact_device_metadata(metadata: &mut serde_json::Value) {
+    let Some(object) = metadata.as_object_mut() else {
+        return;
+    };
+    for key in DEVICE_METADATA_KEYS {
+        if object.contains_key(*key) {
+            object.insert(
+                (*key).to_string(),
+                serde_json::Value::String(crate::finding::REDACTED_DEVICE_VALUE.to_string()),
+            );
+        }
+    }
+}
+
+/// Serialize events as JSONL. `redact_device` applies [`redact_device_metadata`].
+///
+/// # Errors
+///
+/// Returns an error if an event cannot be serialized.
+pub fn events_to_jsonl(events: &[ActivityEvent], redact_device: bool) -> Result<String> {
+    let mut out = String::new();
+    for event in events {
+        let mut value =
+            serde_json::to_value(event).context("Failed to serialize activity event")?;
+        if redact_device {
+            if let Some(metadata) = value.get_mut("metadata") {
+                redact_device_metadata(metadata);
+            }
+        }
+        let line = serde_json::to_string(&value).context("Failed to serialize activity event")?;
+        out.push_str(&line);
+        out.push('\n');
+    }
+    Ok(out)
 }
 
 /// Redact sensitive values from tool arguments
@@ -283,5 +382,161 @@ mod tests {
         assert!(log_path.to_string_lossy().contains("balerx"));
         assert!(log_path.to_string_lossy().contains("logs"));
         assert!(log_path.to_string_lossy().ends_with("activity.jsonl"));
+    }
+
+    #[test]
+    fn redact_device_metadata_replaces_identity_and_keeps_os() {
+        let mut metadata = serde_json::json!({
+            "machine": "synth-host",
+            "user": "synth-user",
+            "username": "synth-user",
+            "cwd": "~/proj",
+            "os": "linux",
+            "matched_rule": "deny_env_files"
+        });
+        redact_device_metadata(&mut metadata);
+        assert_eq!(metadata["machine"], "[REDACTED]");
+        assert_eq!(metadata["user"], "[REDACTED]");
+        assert_eq!(metadata["username"], "[REDACTED]");
+        assert_eq!(metadata["cwd"], "[REDACTED]");
+        assert_eq!(metadata["os"], "linux");
+        assert_eq!(metadata["matched_rule"], "deny_env_files");
+        assert!(metadata.get("hostname").is_none());
+    }
+
+    #[test]
+    fn events_to_jsonl_redacts_device_fields_only_when_asked() {
+        let metadata = serde_json::json!({
+            "machine": "synth-host",
+            "user": "synth-user",
+            "os": "linux",
+            "cwd": "~/proj"
+        });
+        let plain =
+            events_to_jsonl(
+                &[ActivityEvent::new("pre_tool_use", "cursor", "read")
+                    .with_metadata(metadata.clone())],
+                false,
+            )
+            .expect("jsonl");
+        assert!(plain.contains("synth-host"), "{plain}");
+        assert!(plain.contains("synth-user"), "{plain}");
+        assert!(plain.contains("~/proj"), "{plain}");
+        let redacted = events_to_jsonl(
+            &[ActivityEvent::new("pre_tool_use", "cursor", "read").with_metadata(metadata)],
+            true,
+        )
+        .expect("jsonl");
+        assert!(!redacted.contains("synth-host"), "{redacted}");
+        assert!(!redacted.contains("synth-user"), "{redacted}");
+        assert!(!redacted.contains("~/proj"), "{redacted}");
+        assert!(redacted.contains("\"os\":\"linux\""), "{redacted}");
+    }
+
+    fn sample_event(id: &str, timestamp: &str, agent: &str) -> ActivityEvent {
+        let mut event = ActivityEvent::new("pre_tool_use", agent, "file_read");
+        event.timestamp = timestamp.to_string();
+        event.event_id = id.to_string();
+        event
+    }
+
+    fn append_all(log: &ActivityLog, events: &[ActivityEvent]) {
+        for event in events {
+            log.append(event.clone()).expect("append");
+        }
+    }
+
+    #[test]
+    fn filter_and_read_recent_keep_the_newest_five_of_twenty() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = ActivityLog::new(dir.path().join("activity.jsonl"), true);
+        let events: Vec<ActivityEvent> = (0..20)
+            .map(|index| {
+                sample_event(
+                    &format!("id-{index}"),
+                    &format!("2026-06-01T12:00:{index:02}.000000{index:03}Z"),
+                    "cursor",
+                )
+            })
+            .collect();
+        append_all(&log, &events);
+
+        let recent = log.filter(None, None, 5).expect("filter");
+        let ids: Vec<_> = recent.iter().map(|event| event.event_id.as_str()).collect();
+        assert_eq!(ids, ["id-15", "id-16", "id-17", "id-18", "id-19"]);
+        let again = log.read_recent(5).expect("recent");
+        assert_eq!(again.len(), 5, "read_recent uses the same newest window");
+        assert_eq!(again.last().expect("last").event_id, "id-19");
+    }
+
+    #[test]
+    fn filter_orders_by_timestamp_when_the_file_is_not_chronological() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = ActivityLog::new(dir.path().join("activity.jsonl"), true);
+        let events: Vec<ActivityEvent> = (0..20)
+            .map(|index| {
+                let second = (index * 7) % 20;
+                sample_event(
+                    &format!("id-{index}"),
+                    &format!("2026-06-01T12:00:{second:02}Z"),
+                    "cursor",
+                )
+            })
+            .collect();
+        append_all(&log, &events);
+
+        let recent = log.filter(None, None, 5).expect("filter");
+        let ids: Vec<_> = recent.iter().map(|event| event.event_id.as_str()).collect();
+        assert_eq!(ids, ["id-5", "id-8", "id-11", "id-14", "id-17"]);
+    }
+
+    #[test]
+    fn filter_tails_within_one_agent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = ActivityLog::new(dir.path().join("activity.jsonl"), true);
+        for index in 0..10 {
+            let agent = if index % 2 == 0 {
+                "cursor"
+            } else {
+                "claude-code"
+            };
+            log.append(sample_event(
+                &format!("id-{index}"),
+                &format!("2026-06-01T12:00:{index:02}Z"),
+                agent,
+            ))
+            .expect("append");
+        }
+
+        let recent = log.filter(Some("cursor"), None, 2).expect("filter");
+        let ids: Vec<_> = recent.iter().map(|event| event.event_id.as_str()).collect();
+        assert_eq!(ids, ["id-6", "id-8"]);
+    }
+
+    #[test]
+    fn format_activity_timestamp_drops_nanos_and_labels_the_zone() {
+        let raw = "2026-06-01T12:00:15.123456789Z";
+        let formatted = format_activity_timestamp(raw);
+        assert!(!formatted.contains("123456789"), "{formatted}");
+        assert!(!formatted.contains('.'), "{formatted}");
+
+        let parsed = chrono::DateTime::parse_from_rfc3339(raw).expect("rfc3339");
+        let local = parsed.with_timezone(&chrono::Local);
+        let clock = local.format("%Y-%m-%d %H:%M:%S").to_string();
+        assert!(formatted.starts_with(&clock), "{formatted}");
+        let zone = local.format("%Z").to_string();
+        let offset = local.format("%:z").to_string();
+        if zone_label_is_name(&zone, &offset) {
+            assert!(formatted.ends_with(&format!(" {zone}")), "{formatted}");
+        } else if offset == "+00:00" || offset == "-00:00" {
+            assert!(formatted.ends_with(" UTC"), "{formatted}");
+        } else {
+            assert!(formatted.ends_with(&format!(" {offset}")), "{formatted}");
+        }
+
+        assert_eq!(
+            format_activity_timestamp("not-a-timestamp"),
+            "not-a-timestamp"
+        );
     }
 }

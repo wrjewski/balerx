@@ -641,6 +641,67 @@ impl AgentDefinition {
     }
 }
 
+/// Whether HOOK-GAP-001 should run for this scan target.
+///
+/// Guard hooks are a user-environment control. A default scan (no path) and an
+/// explicit scan of the home directory raise HOOK-GAP-001. A project, repo, or
+/// file path skips it unless `include_hook_gap` is set.
+#[must_use]
+pub fn hook_gap_applies_to_target(
+    scan_path: Option<&Path>,
+    home: Option<&Path>,
+    include_hook_gap: bool,
+) -> bool {
+    if include_hook_gap {
+        return true;
+    }
+    match scan_path {
+        None => true,
+        Some(path) => home.is_some_and(|home| same_directory(path, home)),
+    }
+}
+
+fn same_directory(left: &Path, right: &Path) -> bool {
+    directory_key(left) == directory_key(right)
+}
+
+fn directory_key(path: &Path) -> String {
+    let resolved = path
+        .canonicalize()
+        .unwrap_or_else(|_| lexical_directory(path));
+    let mut text = resolved.to_string_lossy().replace('\\', "/");
+    if let Some(stripped) = text.strip_prefix("//?/") {
+        text = stripped.to_string();
+    }
+    while text.len() > 1 && text.ends_with('/') {
+        text.pop();
+    }
+    #[cfg(windows)]
+    {
+        text.make_ascii_lowercase();
+    }
+    text
+}
+
+fn lexical_directory(path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+    };
+    let mut out = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                let _ = out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 /// `%APPDATA%` replacement. A non-empty `BALERX_APPDATA` wins. An empty value is ignored.
 fn appdata_dir() -> Option<String> {
     for key in ["BALERX_APPDATA", "APPDATA"] {
@@ -725,5 +786,41 @@ mod home_tests {
                 .all(|path| path.is_absolute() && !path.starts_with(&project)),
             "home configs stay under HOME, not the scan directory: {home:?}"
         );
+    }
+
+    #[test]
+    fn hook_gap_applies_to_default_and_home_scans_only() {
+        let root = std::env::temp_dir().join(format!(
+            "balerx-hook-gap-target-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let home = root.join("home");
+        let project = root.join("project");
+        std::fs::create_dir_all(&home).expect("home");
+        std::fs::create_dir_all(&project).expect("project");
+        let file = project.join("mcp.json");
+        std::fs::write(&file, "{}\n").expect("file");
+
+        assert!(hook_gap_applies_to_target(None, Some(&home), false));
+        assert!(hook_gap_applies_to_target(Some(&home), Some(&home), false));
+        assert!(!hook_gap_applies_to_target(
+            Some(&project),
+            Some(&home),
+            false
+        ));
+        assert!(!hook_gap_applies_to_target(Some(&file), Some(&home), false));
+        assert!(!hook_gap_applies_to_target(Some(&project), None, false));
+        assert!(hook_gap_applies_to_target(
+            Some(&project),
+            Some(&home),
+            true
+        ));
+        assert!(hook_gap_applies_to_target(Some(&file), Some(&home), true));
+        assert!(hook_gap_applies_to_target(None, None, true));
+        let _ = std::fs::remove_dir_all(root);
     }
 }
