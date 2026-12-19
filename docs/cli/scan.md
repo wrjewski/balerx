@@ -15,8 +15,10 @@ balerx scan --fail-on high
 balerx scan --fail-on-unreadable
 balerx scan --json scan.json --sarif scan.sarif --html report.html
 balerx scan --json results.json --quiet
+balerx scan --json scan.json --redact-device
 balerx scan --write-baseline baseline.json
 balerx scan --exclude '**/.cursor/**'
+balerx scan . --include-hook-gap
 ```
 
 `scan` accepts an optional path. A directory is the poison-scan root and the folder where the scanner looks for known project config names (`.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`, `.claude/settings.json`, `.claude.json`, `.kiro/settings/mcp.json`, `opencode.json`). Nested copies of those files are not walked. Instruction-file checks still recurse in that directory. A file is scanned as one config. Logs and tracing go to stderr. `--quiet` (`-q`) turns tracing off and skips the terminal report. The timestamp is the local clock.
@@ -29,7 +31,7 @@ A pipe, CI, `TERM=dumb`, `--format json`, `--format sarif`, and `--quiet` keep t
 
 When `~/.balerx/policy.yaml` is missing, stderr includes `No policy set yet. Run: balerx setup`. `--quiet` hides that line. The GitHub Action passes `--quiet`. The scan does not open the checklist.
 
-HOOK-GAP-001's suggested fix is `Run: balerx guard install claude-code` or `Run: balerx guard install cursor`, plus `More: https://balerxgate.com/docs/guard`. An empty, whitespace-only, or BOM-only JSON, TOML, or YAML config is info and the message is `Configuration file is empty`. The suggested fix matches the file: `{ "servers": {} }` for a VS Code `mcp.json`, `{ "mcpServers": {} }` for Cursor, Claude, Windsurf, Cline, Roo, and Gemini JSON, and `[mcp_servers]` or `[mcp_servers.<name>]` for Codex TOML. Claude Code `settings.json` and VS Code `settings.json` suggest `{}`. Aider, Continue, and Goose suggest YAML. Malformed JSON or TOML stays high and includes the parser line and column.
+HOOK-GAP-001's suggested fix is `Run: balerx guard install claude-code` or `Run: balerx guard install cursor`, plus `More: https://balerxgate.com/docs/guard`. A default scan (no path) and a scan of the user home directory raise it. A project, repo, or file scan such as `balerx scan .` does not, including in CI. Pass `--include-hook-gap` to raise it on those scans. An empty, whitespace-only, or BOM-only JSON, TOML, or YAML config is info and the message is `Configuration file is empty`. The suggested fix matches the file: `{ "servers": {} }` for a VS Code `mcp.json`, `{ "mcpServers": {} }` for Cursor, Claude, Windsurf, Cline, Roo, and Gemini JSON, and `[mcp_servers]` or `[mcp_servers.<name>]` for Codex TOML. Claude Code `settings.json` and VS Code `settings.json` suggest `{}`. Aider, Continue, and Goose suggest YAML. Malformed JSON or TOML stays high and includes the parser line and column.
 
 `--exclude PATH` drops findings under that path or glob (`**/.cursor/**`, `.cursor`). Repeat it to skip more than one. `--baseline FILE` reads a JSON file shaped as `{"ignore":[{"rule_id":"MCP-REMOTE-001","resource":".cursor/mcp.json"}]}` and hides those findings. JSON `rule_id` is the same code as SARIF. The old Rust name still matches. Unmatched entries warn on stderr. `--write-baseline FILE` writes that JSON from the current findings, after `--exclude` and before `--baseline` is applied. A missing `resource` field, a bad baseline file, and a usage error (unknown flag) exit 64.
 
@@ -61,7 +63,7 @@ balerx diff --fail-on high
 ## Output
 
 - Terminal: live progress and a one-screen summary. `--details` adds the full findings, in a pager when they are taller than the screen. `--plain`, `--format text`, a pipe, and `TERM=dumb` print the full text report (summary box, findings, and suggested fixes) with no pager.
-- JSON: device, agents, and findings. `rule_id` is the rule code (the same value as SARIF `ruleId`). Secret values are redacted.
+- JSON: device, agents, and findings. `rule_id` is the rule code (the same value as SARIF `ruleId`). Secret values are redacted. `device` records `hostname`, `platform` (OS family: `linux`, `macos`, or `windows`), `os_version`, `id` (null in this version), and `balerx_version`. `--redact-device` (alias `--no-device`) replaces `hostname` and `os_version` with `[REDACTED]` and clears `id` in that run's terminal report, JSON (`--json` and `--format json`), and HTML. `platform` and `balerx_version` stay. SARIF has no hostname field. The flag does not change a JSON file you already wrote.
 - SARIF 2.1.0: for code scanning. The report's `informationUri` is `https://github.com/wrjewski/balerx`. `driver.rules` lists each rule that fired, with that rule's summary, `name`, `helpUri`, and `security-severity` (the highest finding for that rule). Result locations use a path relative to the working directory when the file is under it. A file under the home directory and outside the working directory is `~/...` rather than an absolute path. `region.startLine` is set when the finding has a line. Each result includes `partialFingerprints.balerx/v1` (rule, path, line, title, and JSON key or server name). Path aliases of the same finding share that identity; two secrets in one file do not. Fingerprints never include a secret value.
 - HTML: a single-file report.
 
@@ -103,7 +105,7 @@ The command stays offline until both a URL and a key are set. Sign up at https:/
 
 `--scan` needs the `scan:upload` scope. `--activity-log` needs `activity:write`. A rejected key prints `Upload failed: the server rejected the API key (HTTP 401). Check BALERX_API_KEY.` A missing scope prints `This key is missing the scan:upload permission. Create a key with it in Settings.` (or `activity:write` for an activity-log upload). A missing upload file prints `Could not read file:` and the path.
 
-`--activity-log` uploads Guard metadata. Tool arguments are removed before the request. `--lockfile` attaches drift to a scan upload.
+`--scan` sends the device fields in that JSON file: `hostname`, `platform`, `os_version`, `id` when set, and `balerx_version`. Upload does not add a hostname that the file omitted. A file written with `--redact-device` uploads `[REDACTED]` for `hostname` and `os_version`. `--lockfile` without `--scan` sends `device.hostname` from this machine, plus drift. `--activity-log` removes tool arguments and still sends `metadata.machine` (hostname), `metadata.user` (OS user), `metadata.os` (OS family), and `metadata.cwd` (working directory, home-relative). `--lockfile` with `--scan` attaches drift to that scan upload.
 
 ## Presence check
 
@@ -131,5 +133,5 @@ Rules are compiled into `balerx-core` (`RuleId` in `crates/balerx-core/src/rules
 | `SECRET` | Keys and tokens in config, env, and args. Values are redacted in output. Credentials in MCP server URLs (userinfo and sensitive query parameters) are also redacted in terminal, JSON, SARIF, HTML (including unpinned and latest-tag finding titles), the lockfile (including package name/version), and upload. Credential-like flags and Authorization / Cookie / X-Api-Key / X-Auth* headers are redacted in lockfile command and args. Userinfo is taken from the `@` in the authority only, so a path such as `/pkg@latest` stays. A `/` inside what looks like userinfo ends the authority, so that value is a path and is not redacted. Values in a URL path are not |
 | `AGENT-AUTONOMY` | `approval_policy: never`, `autoApprove: ['*']`, `alwaysAllow`, `bypassPermissions`, `acceptEdits`, `Bash`, `Bash(rm:*)`, `Bash(curl:*)`, `Bash(sudo:*)`, `*`, `skipDangerousModePermissionPrompt`, `enableAllProjectMcpServers`, `danger-full-access` |
 | `TOOL-POISON` | Hidden instructions and exfiltration wording in the scan directory |
-| `HOOK-GAP` | Claude Code or Cursor configured without a Balerx hook. Missing telemetry (`HOOK-GAP-002`) is planned and current scans do not raise it. Other discovered agents get a Guard coverage line in the agents section. That line is separate from findings, leaves the risk score unchanged, and does not trip `--fail-on` |
+| `HOOK-GAP` | Claude Code or Cursor configured without a Balerx hook. Raised on a default or home-directory scan. A project or file scan skips it unless `--include-hook-gap` is set. Missing telemetry (`HOOK-GAP-002`) is planned and current scans do not raise it. Other discovered agents get a Guard coverage line in the agents section. That line is separate from findings, leaves the risk score unchanged, and does not trip `--fail-on` |
 | `CONFIG` | An empty config file is info. A file that is not valid JSON or TOML is high (`CONFIG-001`). A file that could not be read is info (`CONFIG-002`) |

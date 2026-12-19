@@ -39,6 +39,35 @@ balerx_asset() {
   esac
 }
 
+# Git Bash, MSYS, and Cygwin download the Windows zip. The installed file keeps
+# the .exe suffix so the shell can execute it.
+balerx_install_name() {
+  os=${BALERX_INSTALL_OS:-$(uname -s)}
+  case "$os" in
+    MINGW* | MSYS* | CYGWIN* | Windows | windows)
+      printf '%s\n' 'balerx.exe'
+      ;;
+    *)
+      printf '%s\n' 'balerx'
+      ;;
+  esac
+}
+
+balerx_install_dest() {
+  if [ -z "${HOME:-}" ]; then
+    echo "HOME is not set. Set HOME before installing so balerx can be placed in ~/.local/bin." >&2
+    return 1
+  fi
+  case "$HOME" in
+    /* | [A-Za-z]:/* | [A-Za-z]:\\*) ;;
+    *)
+      echo "HOME is not an absolute path: ${HOME}" >&2
+      return 1
+      ;;
+  esac
+  printf '%s\n' "${HOME}/.local/bin"
+}
+
 # Public installs always come from this repository. BALERX_REPO and
 # BALERX_RELEASE_BASE_URL are ignored so a caller cannot retarget the download.
 BALERX_PUBLIC_REPO=wrjewski/balerx
@@ -118,9 +147,111 @@ balerx_reject_archive_entries() {
 }
 
 balerx_warn_ignored_overrides() {
-  if [ -n "${BALERX_REPO:-}${BALERX_GITHUB_REPO:-}${BALERX_RELEASE_BASE_URL:-}" ]; then
-    echo "WARNING: BALERX_REPO, BALERX_GITHUB_REPO, and BALERX_RELEASE_BASE_URL are ignored. Downloads come only from https://github.com/wrjewski/balerx/." >&2
+  if [ -z "${BALERX_REPO:-}${BALERX_GITHUB_REPO:-}${BALERX_RELEASE_BASE_URL:-}" ]; then
+    return 0
   fi
+  echo "WARNING: A download override is set, but this installer ignores it." >&2
+  if [ -n "${BALERX_RELEASE_BASE_URL:-}" ]; then
+    echo "WARNING: BALERX_RELEASE_BASE_URL is set. It cannot retarget downloads." >&2
+  fi
+  echo "WARNING: BALERX_REPO, BALERX_GITHUB_REPO, and BALERX_RELEASE_BASE_URL are ignored. Downloads come only from https://github.com/wrjewski/balerx/releases/." >&2
+}
+
+# Compare dotted versions as major.minor (extra segments ignored). True when $1 >= $2.
+balerx_version_ge() {
+  have=$1
+  need=$2
+  have_maj=${have%%.*}
+  have_rest=${have#*.}
+  if [ "$have_rest" = "$have" ]; then
+    have_min=0
+  else
+    have_min=${have_rest%%.*}
+  fi
+  need_maj=${need%%.*}
+  need_rest=${need#*.}
+  if [ "$need_rest" = "$need" ]; then
+    need_min=0
+  else
+    need_min=${need_rest%%.*}
+  fi
+  case "$have_maj$have_min$need_maj$need_min" in
+    *[!0-9]*) return 1 ;;
+  esac
+  [ "$have_maj" -gt "$need_maj" ] && return 0
+  [ "$have_maj" -lt "$need_maj" ] && return 1
+  [ "$have_min" -ge "$need_min" ]
+}
+
+# Print musl, glibc:X.Y, or unknown. BALERX_TEST_LIBC overrides detection in tests.
+balerx_linux_libc() {
+  if [ -n "${BALERX_TEST_LIBC:-}" ]; then
+    printf '%s\n' "$BALERX_TEST_LIBC"
+    return 0
+  fi
+  for loader in /lib/ld-musl-x86_64.so.1 /lib/ld-musl-aarch64.so.1 /usr/lib/ld-musl-x86_64.so.1 /usr/lib/ld-musl-aarch64.so.1; do
+    if [ -e "$loader" ]; then
+      printf 'musl\n'
+      return 0
+    fi
+  done
+  ldd_out=$(ldd --version 2>&1 || true)
+  case "$ldd_out" in
+    *musl*)
+      printf 'musl\n'
+      return 0
+      ;;
+  esac
+  gc=$(getconf GNU_LIBC_VERSION 2>/dev/null || true)
+  case "$gc" in
+    glibc\ [0-9]*)
+      printf 'glibc:%s\n' "${gc#glibc }"
+      return 0
+      ;;
+  esac
+  ver=$(printf '%s\n' "$ldd_out" | sed -n '1s/.* \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')
+  if [ -n "$ver" ]; then
+    printf 'glibc:%s\n' "$ver"
+    return 0
+  fi
+  printf 'unknown\n'
+}
+
+balerx_linux_unsupported_message() {
+  echo "Prebuilt Linux releases are GNU binaries and need glibc 2.38 or newer." >&2
+  echo "Supported: Ubuntu 24.04+, Debian 13+, Fedora 39+." >&2
+  echo "Not supported: Ubuntu 22.04, Debian 12, RHEL / Rocky / AlmaLinux 9, Amazon Linux 2023, Alpine (musl)." >&2
+  echo "Use a supported distribution, or build locally with cargo. See https://github.com/wrjewski/balerx#install" >&2
+}
+
+# Fail before download when Linux is musl or glibc older than 2.38.
+balerx_linux_preflight() {
+  os=${BALERX_INSTALL_OS:-$(uname -s)}
+  case "$os" in
+    Linux | linux) ;;
+    *) return 0 ;;
+  esac
+  libc=$(balerx_linux_libc)
+  case "$libc" in
+    musl)
+      echo "This Linux machine uses musl (Alpine or a musl-based distro)." >&2
+      balerx_linux_unsupported_message
+      return 1
+      ;;
+    glibc:*)
+      ver=${libc#glibc:}
+      if balerx_version_ge "$ver" 2.38; then
+        return 0
+      fi
+      echo "This Linux machine has glibc ${ver}, which is older than 2.38." >&2
+      balerx_linux_unsupported_message
+      return 1
+      ;;
+    *)
+      echo "WARNING: Could not determine the C library. Prebuilt Linux binaries need glibc 2.38 or newer and do not run on Alpine (musl)." >&2
+      return 0
+      ;;
+  esac
 }
 
 balerx_release_base() {
@@ -137,8 +268,32 @@ balerx_release_base() {
 }
 
 balerx_latest_tag() {
-  effective=$(curl --fail --location --silent --show-error --output /dev/null --write-out '%{url_effective}' "https://github.com/${BALERX_PUBLIC_REPO}/releases/latest") || return 1
-  tag=${effective##*/}
+  latest_url="https://github.com/${BALERX_PUBLIC_REPO}/releases/latest"
+  err=$(mktemp)
+  curl_status=0
+  effective=$(curl --location --silent --show-error --output /dev/null --write-out '%{http_code} %{url_effective}' "$latest_url" 2>"$err") || curl_status=$?
+  http_code=${effective%% *}
+  url_effective=${effective#* }
+  if [ "$http_code" = "404" ]; then
+    rm -f "$err"
+    echo "No Balerx Gate release was found (HTTP 404)." >&2
+    echo "The latest tag may be missing: ${latest_url}" >&2
+    return 1
+  fi
+  if [ "$curl_status" -ne 0 ] || [ -z "$http_code" ] || [ "$http_code" = "000" ]; then
+    echo "Download failed for ${latest_url}. Check the network connection and try again." >&2
+    if [ -s "$err" ]; then
+      cat "$err" >&2
+    fi
+    rm -f "$err"
+    return 1
+  fi
+  rm -f "$err"
+  if [ "$http_code" != "200" ]; then
+    echo "Download failed for ${latest_url} (HTTP ${http_code})." >&2
+    return 1
+  fi
+  tag=${url_effective##*/}
   if ! balerx_version_ok "$tag"; then
     echo "The latest release tag is not a version: ${tag}" >&2
     return 1
@@ -146,8 +301,50 @@ balerx_latest_tag() {
   printf '%s\n' "$tag"
 }
 
+# Download one release file. 404, a transport failure, and any other HTTP status
+# each print their own error. A failed download removes the partial file.
+balerx_download() {
+  url=$1
+  dest=$2
+  release_tag=$3
+  err=$(mktemp)
+  curl_status=0
+  http_code=$(curl --location --silent --show-error --output "$dest" --write-out '%{http_code}' "$url" 2>"$err") || curl_status=$?
+  if [ "$http_code" = "404" ]; then
+    rm -f "$dest" "$err"
+    echo "No Balerx Gate release was found for ${release_tag} (HTTP 404)." >&2
+    echo "The tag may be missing, or the file is not attached to that release: ${url}" >&2
+    return 1
+  fi
+  if [ "$curl_status" -ne 0 ] || [ -z "$http_code" ] || [ "$http_code" = "000" ]; then
+    rm -f "$dest"
+    echo "Download failed for ${url}. Check the network connection and try again." >&2
+    if [ -s "$err" ]; then
+      cat "$err" >&2
+    fi
+    rm -f "$err"
+    return 1
+  fi
+  rm -f "$err"
+  if [ "$http_code" != "200" ]; then
+    rm -f "$dest"
+    echo "Download failed for ${url} (HTTP ${http_code})." >&2
+    return 1
+  fi
+  return 0
+}
+
+balerx_print_cosign_hint() {
+  base=$1
+  identity=$2
+  echo "Verify the release signature with cosign:" >&2
+  printf '  curl -fsSL %s/SHA256SUMS.bundle -o SHA256SUMS.bundle\n' "$base" >&2
+  printf "  cosign verify-blob --bundle SHA256SUMS.bundle --certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-identity-regexp '%s' SHA256SUMS\n" "$identity" >&2
+}
+
 # Check SHA256SUMS with keyless cosign, or the archive with gh, when one is installed.
-# A missing verifier prints a warning. A failed verification stops the install.
+# A missing verifier prints a warning and the cosign command. A failed verification stops the install.
+# Checksum verification has already succeeded before this runs.
 balerx_verify_signature() {
   base=$1
   archive=$2
@@ -167,14 +364,19 @@ balerx_verify_signature() {
     return $?
   fi
   if command -v gh >/dev/null 2>&1 && gh attestation verify --help >/dev/null 2>&1; then
+    gh_status=0
     GH_PROMPT_DISABLED=1 gh attestation verify "$archive" \
       --repo "$BALERX_PUBLIC_REPO" \
       --signer-workflow "${BALERX_PUBLIC_REPO}/.github/workflows/release.yml" \
       --source-ref "refs/tags/${tag}" \
-      --cert-identity "$cert_identity"
-    return $?
+      --cert-identity "$cert_identity" || gh_status=$?
+    echo "cosign is not installed." >&2
+    balerx_print_cosign_hint "$base" "$identity"
+    return "$gh_status"
   fi
   echo "WARNING: SHA256SUMS matched, but the release signature was not checked. Install cosign, or install gh with 'gh attestation verify', to verify wrjewski/balerx releases." >&2
+  echo "cosign is not installed." >&2
+  balerx_print_cosign_hint "$base" "$identity"
   return 0
 }
 
@@ -260,8 +462,18 @@ balerx_extract_archive() {
   esac
 }
 
-# Banner matches balerx-cli banner.rs for v0.2.1. Pipes, NO_COLOR, and a non-UTF-8 locale stay plain ASCII.
+# Banner art matches balerx-cli banner.rs. The printed version is the release tag
+# being installed. Pipes, NO_COLOR, and a non-UTF-8 locale stay plain ASCII.
 balerx_banner() {
+  label=$1
+  if [ -z "${label:-}" ]; then
+    echo "balerx_banner: version is required" >&2
+    return 1
+  fi
+  case "$label" in
+    v*) ;;
+    *) label="v${label}" ;;
+  esac
   cols=${COLUMNS:-}
   if [ -z "$cols" ]; then
     cols=$(tput cols 2>/dev/null || true)
@@ -282,9 +494,9 @@ balerx_banner() {
   fi
   if [ "$plain" = 1 ] || [ "$unicode" = 0 ]; then
     if [ "$cols" -lt 70 ]; then
-      printf '%s\n' '>< Balerx Gate  v0.2.1'
+      printf '%s\n' ">< Balerx Gate  ${label}"
     else
-      printf '%s\n' 'Balerx Gate' 'Security for AI agents' 'v0.2.1'
+      printf '%s\n' 'Balerx Gate' 'Security for AI agents' "$label"
     fi
     return 0
   fi
@@ -294,9 +506,9 @@ balerx_banner() {
   esac
   if [ "$cols" -lt 70 ]; then
     if [ "$truecolor" = 1 ]; then
-  printf '\033[38;2;176;18;46m▟█▙\033[0m Balerx Gate  \033[38;2;176;18;46mv0.2.1\033[0m\n'
+  printf '\033[38;2;176;18;46m▟█▙\033[0m Balerx Gate  \033[38;2;176;18;46m%s\033[0m\n' "$label"
     else
-  printf '\033[38;5;124m▟█▙\033[0m Balerx Gate  \033[38;5;124mv0.2.1\033[0m\n'
+  printf '\033[38;5;124m▟█▙\033[0m Balerx Gate  \033[38;5;124m%s\033[0m\n' "$label"
     fi
     return 0
   fi
@@ -312,7 +524,7 @@ balerx_banner() {
   printf ' \033[38;2;176;18;46m ███     ▄█▄   ██ \033[0m  \033[38;2;142;16;36m█\033[0m  \033[38;2;148;16;38m█\033[0m \033[38;2;153;16;39m█\033[0m  \033[38;2;160;17;41m█\033[0m  \033[38;2;166;17;43m█\033[38;2;169;17;44m█\033[0m  \033[38;2;176;18;46m█\033[0m               \n'
   printf ' \033[38;2;176;18;46m ███     ▀███▄▄██ \033[0m  \033[38;2;142;16;36m▀\033[38;2;144;16;36m█\033[38;2;146;16;37m█\033[38;2;148;16;38m▀\033[0m \033[38;2;153;16;39m█\033[0m  \033[38;2;160;17;41m█\033[0m  \033[38;2;166;17;43m█\033[38;2;169;17;44m█\033[0m  \033[38;2;176;18;46m█\033[38;2;178;21;49m█\033[38;2;180;25;52m█\033[38;2;183;28;56m█\033[0m            \n'
   printf ' \033[38;2;176;18;46m ███       ██████ \033[0m                                 \n'
-  printf ' \033[38;2;176;18;46m████        ██████\033[0m  \033[38;2;168;132;138mSecurity\033[0m \033[38;2;168;132;138mfor\033[0m \033[38;2;168;132;138mAI\033[0m \033[38;2;168;132;138magents\033[0m   \033[38;2;176;18;46mv0.2.1\033[0m\n'
+  printf ' \033[38;2;176;18;46m████        ██████\033[0m  \033[38;2;168;132;138mSecurity\033[0m \033[38;2;168;132;138mfor\033[0m \033[38;2;168;132;138mAI\033[0m \033[38;2;168;132;138magents\033[0m   \033[38;2;176;18;46m%s\033[0m\n' "$label"
   else
   printf ' \033[38;5;124m        ▄██▄      \033[0m  \033[38;5;88m█\033[38;5;88m█\033[38;5;88m█\033[38;5;88m▄\033[0m \033[38;5;88m▄\033[38;5;124m█\033[38;5;124m█\033[38;5;124m▄\033[0m \033[38;5;124m█\033[0m    \033[38;5;124m█\033[38;5;125m█\033[38;5;125m█\033[38;5;125m█\033[0m \033[38;5;125m█\033[38;5;125m▀\033[38;5;125m▀\033[38;5;161m▄\033[0m \033[38;5;167m█\033[0m  \033[38;5;167m█\033[0m  \n'
   printf ' \033[38;5;124m      ▄██████▄    \033[0m  \033[38;5;88m█\033[0m  \033[38;5;88m█\033[0m \033[38;5;88m█\033[0m  \033[38;5;124m█\033[0m \033[38;5;124m█\033[0m    \033[38;5;124m█\033[0m    \033[38;5;125m█\033[0m  \033[38;5;161m█\033[0m \033[38;5;167m▀\033[38;5;167m▄\033[38;5;167m▄\033[38;5;167m▀\033[0m  \n'
@@ -325,7 +537,7 @@ balerx_banner() {
   printf ' \033[38;5;124m ███     ▄█▄   ██ \033[0m  \033[38;5;88m█\033[0m  \033[38;5;88m█\033[0m \033[38;5;88m█\033[0m  \033[38;5;124m█\033[0m  \033[38;5;124m█\033[38;5;124m█\033[0m  \033[38;5;124m█\033[0m               \n'
   printf ' \033[38;5;124m ███     ▀███▄▄██ \033[0m  \033[38;5;88m▀\033[38;5;88m█\033[38;5;88m█\033[38;5;88m▀\033[0m \033[38;5;88m█\033[0m  \033[38;5;124m█\033[0m  \033[38;5;124m█\033[38;5;124m█\033[0m  \033[38;5;124m█\033[38;5;125m█\033[38;5;125m█\033[38;5;125m█\033[0m            \n'
   printf ' \033[38;5;124m ███       ██████ \033[0m                                 \n'
-  printf ' \033[38;5;124m████        ██████\033[0m  \033[38;5;138mSecurity\033[0m \033[38;5;138mfor\033[0m \033[38;5;138mAI\033[0m \033[38;5;138magents\033[0m   \033[38;5;124mv0.2.1\033[0m\n'
+  printf ' \033[38;5;124m████        ██████\033[0m  \033[38;5;138mSecurity\033[0m \033[38;5;138mfor\033[0m \033[38;5;138mAI\033[0m \033[38;5;138magents\033[0m   \033[38;5;124m%s\033[0m\n' "$label"
   fi
 }
 
@@ -336,6 +548,18 @@ fi
 balerx_warn_ignored_overrides
 target=$(balerx_target)
 asset=$(balerx_asset "$target")
+balerx_linux_preflight || exit 1
+if [ -n "${BALERX_VERSION:-}" ]; then
+  if ! balerx_version_ok "$BALERX_VERSION"; then
+    echo "BALERX_VERSION must be a release version like 1.2.3 or v1.2.3." >&2
+    exit 1
+  fi
+fi
+install_dir=$(balerx_install_dest) || exit 1
+if ! mkdir -p "$install_dir"; then
+  echo "Could not create the install directory: ${install_dir}" >&2
+  exit 1
+fi
 if [ -n "${BALERX_VERSION:-}" ]; then
   base=$(balerx_release_base) || exit 1
   version=${BALERX_VERSION#v}
@@ -349,13 +573,8 @@ trap 'rm -rf "$workdir"' EXIT
 cd "$workdir"
 
 echo "Downloading ${asset}"
-if ! curl --fail --location --silent --show-error "${base}/SHA256SUMS" --output SHA256SUMS; then
-  echo "No Balerx Gate release checksum was found." >&2
-  echo "Install from source instead:" >&2
-  echo "  cargo install --git https://github.com/${BALERX_PUBLIC_REPO}.git --path balerx-sensor/crates/balerx-cli" >&2
-  exit 1
-fi
-curl --fail --location --silent --show-error "${base}/${asset}" --output "$asset"
+balerx_download "${base}/SHA256SUMS" SHA256SUMS "$tag"
+balerx_download "${base}/${asset}" "$asset" "$tag"
 
 expected=$(awk -v name="$asset" '$2 == name { print $1; exit }' SHA256SUMS)
 if command -v sha256sum >/dev/null 2>&1; then
@@ -363,7 +582,11 @@ if command -v sha256sum >/dev/null 2>&1; then
 else
   actual=$(shasum -a 256 "$asset" | awk '{ print $1 }')
 fi
-if [ -z "$expected" ] || [ "$expected" != "$actual" ]; then
+if [ -z "$expected" ]; then
+  echo "No checksum for ${asset} was found in SHA256SUMS." >&2
+  exit 1
+fi
+if [ "$expected" != "$actual" ]; then
   echo "Checksum verification failed for ${asset}." >&2
   exit 1
 fi
@@ -380,20 +603,39 @@ if ! balerx_regular_inside "${stage}/${binary}" "$stage"; then
   exit 1
 fi
 
-dest=${HOME}/.local/bin
-mkdir -p "$dest"
+installed_name=$(balerx_install_name)
 chmod 755 "${stage}/${binary}"
-mv "${stage}/${binary}" "${dest}/balerx"
-balerx_banner
+mv "${stage}/${binary}" "${install_dir}/${installed_name}"
+installed_path="${install_dir}/${installed_name}"
+version_status=0
+version_out=$("$installed_path" --version 2>&1) || version_status=$?
+if [ "$version_status" -ne 0 ]; then
+  rm -f "$installed_path"
+  echo "Installed ${installed_path}, but it failed to run --version." >&2
+  printf '%s\n' "$version_out" >&2
+  exit 1
+fi
+want=${tag#v}
+flat=$(printf '%s' "$version_out" | tr "$(printf '\r\n')" '  ')
+case " ${flat} " in
+  *" ${want} "* | *" v${want} "*) ;;
+  *)
+    rm -f "$installed_path"
+    echo "Installed ${installed_path}, but --version did not report ${tag}." >&2
+    printf '%s\n' "$version_out" >&2
+    exit 1
+    ;;
+esac
+balerx_banner "$tag"
 echo ""
-echo "Installed ${dest}/balerx"
+echo "Installed ${installed_path}"
 case ":${PATH}:" in
-  *":${dest}:"*)
+  *":${install_dir}:"*)
     echo "balerx is ready to use in this window. New terminals will pick it up automatically."
     ;;
   *)
-    echo "This window does not have ${dest} on PATH yet. Run:"
-    echo "  export PATH=\"${dest}:\$PATH\""
+    echo "This window does not have ${install_dir} on PATH yet. Run:"
+    echo "  export PATH=\"${install_dir}:\$PATH\""
     echo "New terminals pick it up after that directory is in your shell profile."
     ;;
 esac

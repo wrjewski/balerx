@@ -371,6 +371,19 @@ fn policy_pull_help_lists_required_scope() {
 }
 
 #[test]
+fn policy_pull_help_names_raw() {
+    let help = run_help(&["policy", "pull", "--help"]);
+    assert!(
+        help.contains("--raw"),
+        "policy pull help must name --raw:\n{help}"
+    );
+    assert!(
+        help.contains("without re-serializing") || help.contains("without re-serializ"),
+        "policy pull help must say --raw skips re-serialization:\n{help}"
+    );
+}
+
+#[test]
 fn upload_and_policy_pull_help_name_allow_insecure() {
     for args in [vec!["upload", "--help"], vec!["policy", "pull", "--help"]] {
         let help = run_help(&args);

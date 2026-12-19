@@ -11,7 +11,7 @@ use balerx_core::{
         is_fail_open_allow, MAX_HOOK_INPUT_BYTES,
     },
     lockfile::{DriftType, Lockfile},
-    log::{ActivityEvent, ActivityLog},
+    log::{events_to_jsonl, format_activity_timestamp, ActivityEvent, ActivityLog},
     output::{terminal, write_html, write_json, write_sarif},
     poison::PoisonDetector,
     policy::{Policy, PolicyFile},
@@ -19,6 +19,7 @@ use balerx_core::{
     rules::RuleId,
 };
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap_complete::aot::{generate, Bash, Fish, PowerShell, Zsh};
 use std::collections::HashSet;
 use std::io::{self, BufRead, Read};
 use std::net::IpAddr;
@@ -117,6 +118,14 @@ enum Commands {
         /// Write current findings as a baseline JSON file. `rule_id` is the SARIF code
         #[arg(long, value_name = "FILE")]
         write_baseline: Option<PathBuf>,
+
+        /// Replace hostname and OS version with [REDACTED] and clear device id to null. Platform and the scanner version stay
+        #[arg(long, visible_alias = "no-device")]
+        redact_device: bool,
+
+        /// Raise HOOK-GAP-001 on a project or file scan. Default and home-directory scans already raise it
+        #[arg(long)]
+        include_hook_gap: bool,
     },
 
     /// Generate or update agent lockfile
@@ -219,7 +228,9 @@ enum Commands {
 
     /// Choose a local Guard policy and write ~/.balerx/policy.yaml. Offline.
     ///
-    /// A terminal shows a checklist. Arrow keys move, space toggles, and enter confirms.
+    /// A terminal shows a checklist. The first row is a preset (`strict`, `balanced`, or `minimal`).
+    /// Arrow keys move, left/right on the preset row applies it, space toggles a rule, and enter confirms.
+    /// Esc, Ctrl-C, or Ctrl-D cancels and restores the cursor. All rules off prints a warning.
     /// `--yes` writes the balanced preset. `--preset strict|balanced|minimal` writes that preset.
     /// A new strict or balanced file sets `timeout_ms` to 250. Strict also sets `fail_open: false`. Existing files keep their values; a kept timeout below 250 prints a warning.
     /// When stdin is not a terminal, the balanced preset is written and this command does not prompt.
@@ -237,6 +248,11 @@ enum Commands {
     Doctor,
 
     /// Print a shell completion script
+    ///
+    /// Writes a clap-generated script for bash, zsh, fish, or powershell.
+    /// The script completes nested subcommands and flags, including
+    /// `scan --sarif` and `guard install`. Save it to your shell's completion
+    /// directory, or source it in the current session. Offline.
     Completions {
         /// bash, zsh, fish, or powershell
         #[arg(value_enum)]
@@ -295,6 +311,8 @@ enum PolicyCommands {
 
     /// Open the checklist again, pre-filled from the current policy file.
     ///
+    /// The checklist includes the same preset row as setup. Cancel prints
+    /// `Policy edit cancelled. The existing file was not changed.` rather than the setup `--yes` / `--replace` message.
     /// `--preset` or `--yes` rewrites the file without a terminal. The previous file is copied to `policy.yaml.bak`.
     /// `global.fail_open` and `global.timeout_ms` are kept from the current file. A kept timeout below 250 prints a warning.
     Edit(setup::SetupArgs),
@@ -318,6 +336,11 @@ enum PolicyCommands {
         /// Destination. Defaults to `~/.balerx/policy.yaml`.
         #[arg(long)]
         output: Option<PathBuf>,
+
+        /// Write the server YAML bytes without re-serializing.
+        /// Invalid YAML is still rejected. Default pull parses and rewrites the document.
+        #[arg(long)]
+        raw: bool,
 
         /// Allow plain `http://` to a non-loopback host. Sends the ingest key in the clear.
         /// Loopback HTTP (`localhost`, `127.0.0.0/8`, `::1`) is already allowed.
@@ -352,10 +375,10 @@ enum GuardCommands {
 
 #[derive(Subcommand)]
 enum LogCommands {
-    /// View recent activity
+    /// View recent activity. The newest entries are last.
     View {
-        /// Number of entries to show
-        #[arg(short, long, default_value = "50")]
+        /// Number of entries to show. The newest entries are last.
+        #[arg(short = 'n', long, visible_short_alias = 'l', default_value = "50")]
         limit: usize,
 
         /// Filter by agent name
@@ -365,6 +388,18 @@ enum LogCommands {
         /// Filter by event type
         #[arg(short = 't', long)]
         event_type: Option<String>,
+
+        /// Print the selected entries as JSON. Timestamps stay RFC3339.
+        #[arg(long)]
+        json: bool,
+
+        /// Write the selected entries as JSON lines. The log file on disk stays
+        #[arg(long, value_name = "FILE")]
+        json_out: Option<PathBuf>,
+
+        /// Replace hostname, OS user, and working directory with [REDACTED] in --json and --json-out. The text view does not print those fields. The log file on disk stays. OS family stays
+        #[arg(long, visible_alias = "no-device")]
+        redact_device: bool,
     },
 }
 
@@ -472,6 +507,8 @@ struct ScanOptions {
     exclude: Vec<PathBuf>,
     baseline: Option<PathBuf>,
     write_baseline: Option<PathBuf>,
+    redact_device: bool,
+    include_hook_gap: bool,
 }
 
 /// Operator/usage errors. Distinct from finding severities (0/1/2).
@@ -515,7 +552,11 @@ fn main() -> Result<()> {
         .with_ansi(!no_color && std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .init();
 
-    match cli.command {
+    dispatch_command(cli.command, no_color)
+}
+
+fn dispatch_command(command: Commands, no_color: bool) -> Result<()> {
+    match command {
         Commands::Scan {
             path,
             format,
@@ -531,6 +572,8 @@ fn main() -> Result<()> {
             exclude,
             baseline,
             write_baseline,
+            redact_device,
+            include_hook_gap,
         } => {
             run_scan(ScanOptions {
                 path,
@@ -547,6 +590,8 @@ fn main() -> Result<()> {
                 exclude,
                 baseline,
                 write_baseline,
+                redact_device,
+                include_hook_gap,
             })?;
         }
         Commands::Lock { output } => {
@@ -616,7 +661,8 @@ fn dispatch_policy(command: PolicyCommands, no_color: bool) -> Result<()> {
             api_key,
             output,
             allow_insecure,
-        } => run_policy_pull(api_url, api_key, output, allow_insecure),
+            raw,
+        } => run_policy_pull(api_url, api_key, output, allow_insecure, raw),
     }
 }
 
@@ -638,6 +684,8 @@ fn run_scan(options: ScanOptions) -> Result<()> {
         exclude,
         baseline,
         write_baseline,
+        redact_device,
+        include_hook_gap,
     } = options;
     let scan_path = scan_path.as_deref();
     let mode = scan_presentation(
@@ -787,34 +835,40 @@ fn run_scan(options: ScanOptions) -> Result<()> {
 
     progress.begin("Guard hooks");
     let guard_before = result.findings.len();
-    for agent in result.agents.clone() {
-        if matches!(agent.definition_id.as_str(), "claude-code" | "cursor")
-            && !agent.config_paths.is_empty()
-            && !agent.config_paths.iter().any(|path| {
-                std::fs::read_to_string(path).is_ok_and(|text| {
-                    text.to_ascii_lowercase().contains("balerx")
-                        && text.to_ascii_lowercase().contains("hook")
+    if balerx_core::agent::hook_gap_applies_to_target(
+        scan_path,
+        balerx_core::agent::home_dir().as_deref(),
+        include_hook_gap,
+    ) {
+        for agent in result.agents.clone() {
+            if matches!(agent.definition_id.as_str(), "claude-code" | "cursor")
+                && !agent.config_paths.is_empty()
+                && !agent.config_paths.iter().any(|path| {
+                    std::fs::read_to_string(path).is_ok_and(|text| {
+                        text.to_ascii_lowercase().contains("balerx")
+                            && text.to_ascii_lowercase().contains("hook")
+                    })
                 })
-            })
-        {
-            if let Some(fix) = balerx_core::rules::hook_gap_install_fix(&agent.definition_id) {
-                result.add_finding(
-                    Finding::new(
-                        RuleId::HookGapNoGuard,
-                        FindingSeverity::Medium,
-                        format!("Guard hooks are not installed for {}", agent.name),
-                        "This agent has a config file and no Balerx hook entry".to_string(),
-                    )
-                    .with_agent(&agent.name)
-                    .with_resource(
-                        agent
-                            .config_paths
-                            .first()
-                            .map(|path| config_resource(path))
-                            .unwrap_or_default(),
-                    )
-                    .with_fix(fix),
-                );
+            {
+                if let Some(fix) = balerx_core::rules::hook_gap_install_fix(&agent.definition_id) {
+                    result.add_finding(
+                        Finding::new(
+                            RuleId::HookGapNoGuard,
+                            FindingSeverity::Medium,
+                            format!("Guard hooks are not installed for {}", agent.name),
+                            "This agent has a config file and no Balerx hook entry".to_string(),
+                        )
+                        .with_agent(&agent.name)
+                        .with_resource(
+                            agent
+                                .config_paths
+                                .first()
+                                .map(|path| config_resource(path))
+                                .unwrap_or_default(),
+                        )
+                        .with_fix(fix),
+                    );
+                }
             }
         }
     }
@@ -893,6 +947,9 @@ fn run_scan(options: ScanOptions) -> Result<()> {
         quiet,
     );
     relativize_agent_paths(&mut result);
+    if redact_device {
+        result.redact_device();
+    }
 
     if json_path.is_some() || sarif_path.is_some() || html_path.is_some() {
         if let Some(path) = json_path {
@@ -1829,6 +1886,20 @@ fn run_hook(event_type: &str) -> Result<()> {
     std::process::exit(outcome.exit_code);
 }
 
+fn write_activity_jsonl(path: &Path, events: &[ActivityEvent]) -> Result<()> {
+    let body = events_to_jsonl(events, false)?;
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty() && !parent.exists())
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Could not create directory {}", parent.display()))?;
+    }
+    std::fs::write(path, body)
+        .with_context(|| format!("Could not write JSON {}", path.display()))?;
+    Ok(())
+}
+
 fn run_log(command: LogCommands) -> Result<()> {
     let log = ActivityLog::default_log();
 
@@ -1837,8 +1908,30 @@ fn run_log(command: LogCommands) -> Result<()> {
             limit,
             agent,
             event_type,
+            json,
+            json_out,
+            redact_device,
         } => {
-            let events = log.filter(agent.as_deref(), event_type.as_deref(), limit)?;
+            let mut events = log.filter(agent.as_deref(), event_type.as_deref(), limit)?;
+            if redact_device {
+                for event in &mut events {
+                    balerx_core::log::redact_device_metadata(&mut event.metadata);
+                }
+            }
+            if let Some(path) = json_out {
+                write_activity_jsonl(&path, &events)?;
+                let notice = format!("JSON output written to: {}", path.display());
+                if json {
+                    eprintln!("{notice}");
+                } else {
+                    println!("{notice}");
+                }
+            }
+
+            if json {
+                println!("{}", serde_json::to_string_pretty(&events)?);
+                return Ok(());
+            }
 
             if events.is_empty() {
                 println!("No activity logged yet.");
@@ -1848,7 +1941,8 @@ fn run_log(command: LogCommands) -> Result<()> {
             println!("Recent activity (showing {} entries):\n", events.len());
 
             for event in events {
-                println!("┌─ {} [{}]", event.timestamp, event.event_type);
+                let timestamp = format_activity_timestamp(&event.timestamp);
+                println!("┌─ {timestamp} [{}]", event.event_type);
                 println!("│  Agent: {}", event.agent);
                 println!("│  Action: {}", event.action);
                 if let Some(resource) = &event.resource {
@@ -2561,29 +2655,14 @@ fn evaluate_hook_with_timeout(
 }
 
 fn print_completions(shell: Shell) {
-    let commands = Cli::command()
-        .get_subcommands()
-        .map(clap::Command::get_name)
-        .filter(|name| *name != "help")
-        .collect::<Vec<_>>()
-        .join(" ");
+    let mut cmd = Cli::command();
+    let name = cmd.get_name().to_string();
+    let mut out = io::stdout();
     match shell {
-        Shell::Bash => {
-            println!("complete -W \"{commands}\" balerx");
-        }
-        Shell::Zsh => {
-            println!("#compdef balerx");
-            println!("compadd {commands}");
-        }
-        Shell::Fish => {
-            println!("complete -c balerx -f -a \"{commands}\"");
-        }
-        Shell::Powershell => {
-            println!("Register-ArgumentCompleter -CommandName balerx -ScriptBlock {{");
-            println!("  param($word)");
-            println!("  '{commands}'.Split(' ') | Where-Object {{ $_ -like \"$word*\" }}");
-            println!("}}");
-        }
+        Shell::Bash => generate(Bash, &mut cmd, &name, &mut out),
+        Shell::Zsh => generate(Zsh, &mut cmd, &name, &mut out),
+        Shell::Fish => generate(Fish, &mut cmd, &name, &mut out),
+        Shell::Powershell => generate(PowerShell, &mut cmd, &name, &mut out),
     }
 }
 
@@ -2637,14 +2716,19 @@ fn drift_json(drift: &DriftType) -> serde_json::Value {
     })
 }
 
-fn install_policy_yaml(yaml: &str, path: &std::path::Path) -> Result<()> {
+fn install_policy_yaml(yaml: &str, path: &std::path::Path, raw: bool) -> Result<()> {
     let policy = Policy::from_yaml_str(yaml)?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
     }
-    policy.to_file(path)
+    if raw {
+        std::fs::write(path, yaml)
+            .with_context(|| format!("Failed to write policy file: {}", path.display()))
+    } else {
+        policy.to_file(path)
+    }
 }
 
 fn run_policy_pull(
@@ -2652,6 +2736,7 @@ fn run_policy_pull(
     api_key: Option<String>,
     output: Option<PathBuf>,
     allow_insecure: bool,
+    raw: bool,
 ) -> Result<()> {
     let (api_url, api_key) = require_remote_credentials(api_url, api_key, allow_insecure)?;
     let base = api_url.trim_end_matches('/');
@@ -2664,7 +2749,7 @@ fn run_policy_pull(
         Some(path) => path,
         None => default_policy_path()?,
     };
-    install_policy_yaml(&yaml, &path)?;
+    install_policy_yaml(&yaml, &path, raw)?;
     println!("Wrote organization policy to {}", path.display());
     Ok(())
 }
@@ -3125,8 +3210,11 @@ mod upload_tests {
     fn oversized_policy_is_rejected_before_it_is_written() {
         let path = std::env::temp_dir().join(format!("balerx-policy-huge-{}", std::process::id()));
         let yaml = format!("version: {}\n", "x".repeat(1024 * 1024));
-        let error = install_policy_yaml(&yaml, &path).expect_err("size");
+        let error = install_policy_yaml(&yaml, &path, false).expect_err("size");
         assert!(error.to_string().contains("1 MiB"), "{error}");
+        assert!(!path.exists());
+        let raw_error = install_policy_yaml(&yaml, &path, true).expect_err("raw size");
+        assert!(raw_error.to_string().contains("1 MiB"), "{raw_error}");
         assert!(!path.exists());
     }
 
@@ -3151,8 +3239,11 @@ mod upload_tests {
     fn invalid_policy_yaml_is_not_written() {
         let path =
             std::env::temp_dir().join(format!("balerx-policy-invalid-{}", std::process::id()));
-        let error = install_policy_yaml("version: [\n", &path);
+        let error = install_policy_yaml("version: [\n", &path, false);
         assert!(error.is_err());
+        assert!(!path.exists());
+        let raw_error = install_policy_yaml("version: [\n", &path, true);
+        assert!(raw_error.is_err());
         assert!(!path.exists());
     }
 
@@ -3166,10 +3257,51 @@ global:
   timeout_ms: 50
 rules: []
 "#;
-        install_policy_yaml(yaml, &path).expect("write policy");
+        install_policy_yaml(yaml, &path, false).expect("write policy");
         let saved = fs::read_to_string(&path).expect("read policy");
         assert!(saved.contains("version"));
         fs::remove_file(path).expect("remove policy");
+    }
+
+    #[test]
+    fn raw_policy_keeps_server_bytes_and_default_reserializes() {
+        let dir = std::env::temp_dir().join(format!(
+            "balerx-policy-raw-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let yaml = "\
+# keep this comment
+version: \"1.0.0\"
+global:
+  fail_open: true
+  timeout_ms: 50
+rules:
+  - id: deny_env_files
+    description: Deny reading .env files
+    enabled: true
+    action: deny
+    conditions:
+      - type: path_pattern
+        pattern: '**/.env'
+";
+        let rewritten = dir.join("rewritten.yaml");
+        let raw = dir.join("raw.yaml");
+        install_policy_yaml(yaml, &rewritten, false).expect("rewrite");
+        install_policy_yaml(yaml, &raw, true).expect("raw");
+        let rewritten_body = fs::read_to_string(&rewritten).expect("read rewritten");
+        let raw_body = fs::read_to_string(&raw).expect("read raw");
+        assert_ne!(rewritten_body, yaml, "default pull must re-serialize");
+        assert!(
+            !rewritten_body.contains("keep this comment"),
+            "re-serialization drops comments: {rewritten_body}"
+        );
+        assert_eq!(raw_body, yaml);
+        fs::remove_dir_all(dir).expect("cleanup");
     }
 
     #[test]

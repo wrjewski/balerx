@@ -224,11 +224,12 @@ jobs:
           rm -rf "${stage}"
           mkdir -p "${stage}"
           find artifacts -type f \( -name 'balerx-*.tar.gz' -o -name 'balerx-*.zip' -o -name 'balerx.spdx.json' \) -exec cp -t "${stage}" {} +
+          cp install.sh install.ps1 "${stage}/"
           cd "${stage}"
           # Reject a tar archive renamed to .zip before hashing the files that ship.
           python3 -m zipfile -t balerx-x86_64-pc-windows-msvc.zip
           python3 -m zipfile -t balerx-aarch64-pc-windows-msvc.zip
-          sha256sum balerx-*.tar.gz balerx-*.zip > SHA256SUMS
+          sha256sum balerx-*.tar.gz balerx-*.zip install.sh install.ps1 > SHA256SUMS
           assets=(
             balerx-x86_64-unknown-linux-gnu.tar.gz
             balerx-aarch64-unknown-linux-gnu.tar.gz
@@ -236,6 +237,8 @@ jobs:
             balerx-aarch64-apple-darwin.tar.gz
             balerx-x86_64-pc-windows-msvc.zip
             balerx-aarch64-pc-windows-msvc.zip
+            install.sh
+            install.ps1
           )
           for name in "${assets[@]}"; do
             test -f "${name}"
@@ -271,4 +274,4 @@ jobs:
           set -euo pipefail
           gh release create "${GITHUB_REF_NAME}" "${stage}"/* \
             --title "${GITHUB_REF_NAME}" \
-            --notes "Balerx Gate scanner ${GITHUB_REF_NAME}. SHA256SUMS is signed with keyless Sigstore (SHA256SUMS.bundle). The binaries themselves are not Authenticode or Apple-signed. Installers check SHA256SUMS, and also verify the bundle when cosign is installed. See CHANGELOG.md. The SBOM is balerx.spdx.json."
+            --notes "Balerx Gate scanner ${GITHUB_REF_NAME}. SHA256SUMS is signed with keyless Sigstore (SHA256SUMS.bundle) and covers the platform archives plus install.sh and install.ps1. The binaries themselves are not Authenticode or Apple-signed. Installers check SHA256SUMS, and also verify the bundle when cosign is installed. See CHANGELOG.md. The SBOM is balerx.spdx.json."

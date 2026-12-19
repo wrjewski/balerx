@@ -2,7 +2,27 @@
 
 ## [Unreleased]
 
-## [0.2.1] - 2026-12-17
+## [0.2.1] - 2026-12-18
+
+- A non-TTY `balerx uninstall` without `--yes` exits 1 and deletes nothing. The rerun hint includes `--purge` when that flag was passed (#114).
+
+- Path glob docs state that `.env` and `.env.local` match `**/.env` / `**/.env.*` while `.environment-notes.md` does not. A leftover `**/.env*` glob is still limited to those `.env` names. `balerx policy pull --raw` writes the server bytes without re-serializing; invalid YAML is still rejected (#116).
+
+- Interactive `balerx setup` and `balerx policy edit` include a preset row so `strict`, `balanced`, and `minimal` can be selected without `--preset`. Ctrl-C restores the cursor, Ctrl-D/EOF exits without hanging, all rules off prints a warning, and `policy edit` cancel text does not mention `--yes` or `--replace` (#100).
+
+- Linux install docs list glibc 2.38+ and the supported distros (Ubuntu 24.04, Debian 13, Fedora 39). `install.sh` fails before download on musl/Alpine or glibc older than 2.38. Cosign verification is documented with commands that match `SHA256SUMS` / `SHA256SUMS.bundle` on the GitHub Release and needs cosign v3. A versioned installer URL is the git tag (`raw.githubusercontent.com/wrjewski/balerx/vX.Y.Z/install.sh`). The installer warns when `BALERX_RELEASE_BASE_URL` is set and still ignores it. The release workflow attaches `install.sh` and `install.ps1` to `SHA256SUMS` on the next scanner tag (#111, #146).
+
+- `balerx completions` prints clap-generated scripts for bash, zsh, fish, and powershell that include nested subcommands and flags such as `scan --sarif` and `guard install` (#113).
+
+- The scan GitHub Action defaults `version` to `0.2.1` and `verify` to `true`, so a missing or failed `cosign` check fails the job instead of skipping. `repo` is an input (default `wrjewski/balerx`). SARIF uploads only after the scan step records an exit code. Docs pin the action at `@v0.2.1` (#112).
+
+- `balerx scan .` and other project or file scans skip HOOK-GAP-001 by default, so CI does not fail on a missing Guard install on the runner. A default scan (no path) and a scan of the home directory still raise it. Pass `--include-hook-gap` to raise it on a project scan (#105).
+
+- Installers print the release tag on the banner. A missing tag (HTTP 404), a network failure, and a checksum mismatch or a missing checksum line each print their own error. `install.sh` checks `HOME` before downloading and installs `balerx.exe` for Git Bash. `install.ps1` checks `LOCALAPPDATA` before downloading. Both run `--version` after install and print the `cosign verify-blob` command when cosign is not installed. Checksum verification is unchanged (#110).
+
+- `balerx log view` shows the newest entries last. `-n` and `-l` both set `--limit`. `--json` prints that window as a JSON array and keeps RFC3339 timestamps. The text view shows local time to the second with a zone label (#109).
+
+- `balerx scan --redact-device` (alias `--no-device`) replaces hostname and OS version with `[REDACTED]` and clears device id to null in that run's report. `balerx log view --json` prints the activity window as a JSON array, and `--json-out FILE` writes it as JSON lines. The same flag replaces hostname, OS user, and working directory in both. The text view does not print those fields. Upload still sends the device fields in the file you pass: scan `hostname`, `platform`, `os_version`, `id`, and `balerx_version`; activity `metadata.machine`, `metadata.user`, `metadata.os`, and `metadata.cwd` (#118).
 
 - Installers reject symlink, hardlink, and device archive entries, extract into a fresh temp directory, and require the installed `balerx` binary to be a regular file in that directory.
 

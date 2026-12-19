@@ -12,6 +12,7 @@ repository = "https://github.com/wrjewski/balerx"
 [workspace.dependencies]
 # CLI and output
 clap = { version = "=4.6.10", features = ["derive", "cargo"] }
+clap_complete = "=4.6.12"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 # serde_yaml 0.9 is unmaintained and pulls unsafe-libyaml (RUSTSEC-2024-0449).
