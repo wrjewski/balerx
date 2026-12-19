@@ -31,32 +31,31 @@ Linux prebuilt archives are GNU (`*-unknown-linux-gnu`) and need **glibc 2.38 or
 
 ### Prebuilt binary
 
-The scripts download only from `https://github.com/wrjewski/balerx/releases/`. `BALERX_REPO`, `BALERX_GITHUB_REPO`, and `BALERX_RELEASE_BASE_URL` are ignored; the installer prints a warning if any of them is set. `BALERX_RELEASE_BASE_URL` cannot retarget downloads. Set `BALERX_VERSION` to any `vX.Y.Z` release tag (the leading `v` is optional) to pin a release; anything else is rejected. The Installed screen banner shows that tag. The script checks `SHA256SUMS` from that same GitHub release before it copies the binary. A missing tag (HTTP 404), a network failure, and a checksum mismatch or a missing checksum line each print their own error and stop. When `cosign` is on `PATH`, it verifies `SHA256SUMS.bundle` against the wrjewski/balerx release workflow for that exact tag. When `cosign` is missing and `gh` can verify artifact attestations, the script uses `gh attestation verify` with the release workflow and the same tag. When `cosign` is missing, the script also prints the `cosign verify-blob` command. The checksum check still has to match. `install.sh` refuses to download when `HOME` is unset. Git Bash (MINGW, MSYS, and Cygwin) installs `balerx.exe`. After install, the script runs `balerx --version`.
+The scripts download only from `https://github.com/wrjewski/balerx/releases/`. `BALERX_REPO`, `BALERX_GITHUB_REPO`, and `BALERX_RELEASE_BASE_URL` are ignored; the installer prints a warning if any of them is set. `BALERX_RELEASE_BASE_URL` cannot retarget downloads. Set `BALERX_VERSION` to any `vX.Y.Z` release tag (the leading `v` is optional) to pin a release; anything else is rejected. The Installed screen banner shows that tag. The script checks `SHA256SUMS` from that same GitHub release before it copies the binary. A missing tag (HTTP 404), a network failure, and a checksum mismatch or a missing checksum line each print their own error and stop. When `cosign` is on `PATH`, it verifies `SHA256SUMS.bundle` against the wrjewski/balerx release workflow for that exact tag. When `cosign` is missing and `gh` is signed in (`gh auth status`) and can verify artifact attestations, the script uses `gh attestation verify` with the release workflow and the same tag. When `cosign` is missing, the script also prints the `cosign verify-blob` command. The checksum check still has to match. `install.sh` refuses to download when `HOME` is unset. Git Bash (MINGW, MSYS, and Cygwin) installs `balerx.exe`. After install, the script runs `balerx --version`.
 
 Linux or macOS, into `$HOME/.local/bin`. The script is saved outside the current directory. This is the same command `balerx self-update` prints:
 
 ```bash
 f="$(mktemp "${TMPDIR:-/tmp}/balerx-install.XXXXXX")" && curl -fsSL https://raw.githubusercontent.com/wrjewski/balerx/main/install.sh -o "$f" && sh "$f"
+export PATH="$HOME/.local/bin:$PATH"
 balerx --version
 ```
 
-Pin the installer itself to a git tag (the script in that tree). Replace `v0.2.0` with the release you want:
+Pin the installer itself to a git tag (the script in that tree). Replace `v0.2.1` with the release you want:
 
 ```bash
-f="$(mktemp "${TMPDIR:-/tmp}/balerx-install.XXXXXX")" && curl -fsSL https://raw.githubusercontent.com/wrjewski/balerx/v0.2.0/install.sh -o "$f" && sh "$f"
+f="$(mktemp "${TMPDIR:-/tmp}/balerx-install.XXXXXX")" && curl -fsSL https://raw.githubusercontent.com/wrjewski/balerx/v0.2.1/install.sh -o "$f" && sh "$f"
 ```
 
 https://balerxgate.com/install.sh is the same script as the GitHub copy (cached about five minutes). Prefer a tag URL when you need a pinned script.
 
-Check the installer script against `SHA256SUMS` from that same release. Current published releases hash the platform archives only. Starting with the next scanner tag, `SHA256SUMS` also lists `install.sh` and `install.ps1`, and those files are attached to the GitHub Release:
+Check the installer script against `SHA256SUMS` from that same release (`v0.2.1` and newer attach `install.sh` and `install.ps1` and hash them in `SHA256SUMS`):
 
 ```bash
-TAG=v0.2.0
-curl -fsSL "https://raw.githubusercontent.com/wrjewski/balerx/${TAG}/install.sh" -o install.sh
-# After a release that includes install.sh in SHA256SUMS:
-# curl -fsSL "https://github.com/wrjewski/balerx/releases/download/${TAG}/SHA256SUMS" -o SHA256SUMS
-# grep ' install.sh$' SHA256SUMS | sha256sum -c
-sha256sum install.sh
+TAG=v0.2.1
+curl -fsSL "https://github.com/wrjewski/balerx/releases/download/${TAG}/install.sh" -o install.sh
+curl -fsSL "https://github.com/wrjewski/balerx/releases/download/${TAG}/SHA256SUMS" -o SHA256SUMS
+grep ' install.sh$' SHA256SUMS | sha256sum -c
 ```
 
 Windows, into `%LOCALAPPDATA%\balerx` (`balerx.exe`).
@@ -82,18 +81,18 @@ The archive names are `balerx-x86_64-unknown-linux-gnu.tar.gz`, `balerx-aarch64-
 
 ### Verify a release with cosign
 
-Every GitHub Release attaches `SHA256SUMS` and `SHA256SUMS.bundle`. Cosign is optional: the installer checks the sums always, and verifies the bundle only when `cosign` is on `PATH`. To verify by hand (this is the command the installer prints; `v0.2.0` is a published tag — use the tag you downloaded):
+Every GitHub Release attaches `SHA256SUMS` and `SHA256SUMS.bundle`. Cosign is optional: the installer checks the sums always, and verifies the bundle only when `cosign` is on `PATH`. To verify by hand (this is the command the installer prints; `v0.2.1` is a published tag — use the tag you downloaded):
 
 ```bash
-curl -fsSL https://github.com/wrjewski/balerx/releases/download/v0.2.0/SHA256SUMS -o SHA256SUMS
-curl -fsSL https://github.com/wrjewski/balerx/releases/download/v0.2.0/SHA256SUMS.bundle -o SHA256SUMS.bundle
-cosign verify-blob --bundle SHA256SUMS.bundle --certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-identity-regexp '^https://github.com/wrjewski/balerx/\.github/workflows/release\.yml@refs/tags/v0\.2\.0$' SHA256SUMS
+curl -fsSL https://github.com/wrjewski/balerx/releases/download/v0.2.1/SHA256SUMS -o SHA256SUMS
+curl -fsSL https://github.com/wrjewski/balerx/releases/download/v0.2.1/SHA256SUMS.bundle -o SHA256SUMS.bundle
+cosign verify-blob --bundle SHA256SUMS.bundle --certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-identity-regexp '^https://github.com/wrjewski/balerx/\.github/workflows/release\.yml@refs/tags/v0\.2\.1$' SHA256SUMS
 sha256sum -c --ignore-missing SHA256SUMS
 ```
 
 This command needs **cosign v3** (for example 3.1.4). Cosign v2 (for example 2.4.1) fails with `bundle does not contain cert`.
 
-The identity regexp is the release workflow at that exact tag. Later tags use the same files and the same issuer; replace `v0.2.0` / `v0\.2\.0` with that tag. If `cosign` is missing, `gh attestation verify` of the archive with `--repo wrjewski/balerx --signer-workflow wrjewski/balerx/.github/workflows/release.yml --source-ref refs/tags/v0.2.0` is the fallback the installer uses.
+The identity regexp is the release workflow at that exact tag. Later tags use the same files and the same issuer; replace `v0.2.0` / `v0\.2\.1` with that tag. If `cosign` is missing, `gh attestation verify` of the archive with `--repo wrjewski/balerx --signer-workflow wrjewski/balerx/.github/workflows/release.yml --source-ref refs/tags/v0.2.1` is the fallback the installer uses.
 
 ### Build from source
 
@@ -102,7 +101,7 @@ Install [rustup](https://rustup.rs/). The `balerx-sensor/rust-toolchain.toml` fi
 From any directory:
 
 ```bash
-cargo install --git https://github.com/wrjewski/balerx.git --path balerx-sensor/crates/balerx-cli
+cargo install --git https://github.com/wrjewski/balerx.git --locked balerx-cli
 ```
 
 From a clone of this repository:

@@ -91,7 +91,6 @@ function Get-BalerxReleaseBase([string]$Repo) {
 
 function Confirm-BalerxSignature([string]$Base, [string]$Work, [string]$Archive, [string]$Tag) {
   $identity = Get-BalerxCosignIdentity $Tag
-  $certIdentity = "https://github.com/$($script:BalerxPublicRepo)/.github/workflows/release.yml@refs/tags/$Tag"
   $cosign = Get-Command cosign -ErrorAction SilentlyContinue
   if ($cosign) {
     $bundle = Join-Path $Work 'SHA256SUMS.bundle'
@@ -114,18 +113,21 @@ function Confirm-BalerxSignature([string]$Base, [string]$Work, [string]$Archive,
     & gh attestation verify --help *> $null
     if ($LASTEXITCODE -eq 0) {
       $env:GH_PROMPT_DISABLED = '1'
-      & gh attestation verify $Archive --repo $script:BalerxPublicRepo --signer-workflow "$($script:BalerxPublicRepo)/.github/workflows/release.yml" --source-ref "refs/tags/$Tag" --cert-identity $certIdentity
-      $ghStatus = $LASTEXITCODE
-      Write-Host "cosign is not installed."
-      Write-BalerxCosignHint $Base $identity
-      if ($ghStatus -ne 0) {
-        Write-Error 'GitHub artifact attestation verification failed.'
-        exit 1
+      & gh auth status *> $null
+      if ($LASTEXITCODE -eq 0) {
+        & gh attestation verify $Archive --repo $script:BalerxPublicRepo --signer-workflow "$($script:BalerxPublicRepo)/.github/workflows/release.yml" --source-ref "refs/tags/$Tag"
+        $ghStatus = $LASTEXITCODE
+        Write-Host "cosign is not installed."
+        Write-BalerxCosignHint $Base $identity
+        if ($ghStatus -ne 0) {
+          Write-Error 'GitHub artifact attestation verification failed.'
+          exit 1
+        }
+        return
       }
-      return
     }
   }
-  Write-Warning "SHA256SUMS matched, but the release signature was not checked. Install cosign, or install gh with 'gh attestation verify', to verify wrjewski/balerx releases."
+  Write-Warning "SHA256SUMS matched, but the release signature was not checked. Install cosign, or sign in with 'gh auth login' to use 'gh attestation verify', to verify wrjewski/balerx releases."
   Write-Host "cosign is not installed."
   Write-BalerxCosignHint $Base $identity
 }
