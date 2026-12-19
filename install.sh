@@ -350,7 +350,6 @@ balerx_verify_signature() {
   archive=$2
   tag=$3
   identity=$(balerx_cosign_identity "$tag") || return 1
-  cert_identity="https://github.com/${BALERX_PUBLIC_REPO}/.github/workflows/release.yml@refs/tags/${tag}"
   if command -v cosign >/dev/null 2>&1; then
     if ! curl --fail --location --silent --show-error "${base}/SHA256SUMS.bundle" --output SHA256SUMS.bundle; then
       echo "cosign is installed, but SHA256SUMS.bundle was not downloaded." >&2
@@ -363,18 +362,17 @@ balerx_verify_signature() {
       SHA256SUMS
     return $?
   fi
-  if command -v gh >/dev/null 2>&1 && gh attestation verify --help >/dev/null 2>&1; then
+  if command -v gh >/dev/null 2>&1 && gh attestation verify --help >/dev/null 2>&1 && GH_PROMPT_DISABLED=1 gh auth status >/dev/null 2>&1; then
     gh_status=0
     GH_PROMPT_DISABLED=1 gh attestation verify "$archive" \
       --repo "$BALERX_PUBLIC_REPO" \
       --signer-workflow "${BALERX_PUBLIC_REPO}/.github/workflows/release.yml" \
-      --source-ref "refs/tags/${tag}" \
-      --cert-identity "$cert_identity" || gh_status=$?
+      --source-ref "refs/tags/${tag}" || gh_status=$?
     echo "cosign is not installed." >&2
     balerx_print_cosign_hint "$base" "$identity"
     return "$gh_status"
   fi
-  echo "WARNING: SHA256SUMS matched, but the release signature was not checked. Install cosign, or install gh with 'gh attestation verify', to verify wrjewski/balerx releases." >&2
+  echo "WARNING: SHA256SUMS matched, but the release signature was not checked. Install cosign, or sign in with 'gh auth login' to use 'gh attestation verify', to verify wrjewski/balerx releases." >&2
   echo "cosign is not installed." >&2
   balerx_print_cosign_hint "$base" "$identity"
   return 0
