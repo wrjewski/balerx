@@ -26,7 +26,7 @@ jobs:
           cosign-release: v3.1.4
 
       - name: Scan
-        uses: wrjewski/balerx/.github/actions/scan@v0.2.1
+        uses: wrjewski/balerx/.github/actions/scan@v0.2.2
         with:
           path: .
           fail-on: high
@@ -37,7 +37,7 @@ jobs:
 
 | Name | Default | Notes |
 | --- | --- | --- |
-| `version` | `0.2.1` | CLI release without a leading `v`. Empty uses the latest release. |
+| `version` | `0.2.2` | CLI release without a leading `v`. Empty uses the latest release. |
 | `repo` | `wrjewski/balerx` | GitHub `owner/name` that publishes the release. |
 | `verify` | `true` | Require `cosign`. The job fails if `cosign` is missing or verification fails. Set `false` to skip the signature check. Checksums still run. |
 | `path` | `.` | Directory or file to scan. |

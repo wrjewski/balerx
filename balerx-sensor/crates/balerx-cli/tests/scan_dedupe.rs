@@ -316,7 +316,7 @@ fn github_action_fails_closed_on_verify_and_pins_release() {
     let action = fs::read_to_string(surface.join(".github/actions/scan/action.yml"))
         .expect("scan action.yml");
     assert!(
-        action.contains("default: '0.2.1'"),
+        action.contains("default: '0.2.2'"),
         "CLI release default must be pinned:\n{action}"
     );
     assert!(
@@ -353,7 +353,7 @@ fn github_action_fails_closed_on_verify_and_pins_release() {
     let readme = fs::read_to_string(surface.join(".github/actions/scan/README.md"))
         .expect("scan action README");
     assert!(
-        readme.contains("wrjewski/balerx/.github/actions/scan@v0.2.1"),
+        readme.contains("wrjewski/balerx/.github/actions/scan@v0.2.2"),
         "{readme}"
     );
     assert!(
@@ -363,7 +363,7 @@ fn github_action_fails_closed_on_verify_and_pins_release() {
 
     let public_readme = fs::read_to_string(surface.join("README.md")).expect("public README");
     assert!(
-        public_readme.contains("wrjewski/balerx/.github/actions/scan@v0.2.1"),
+        public_readme.contains("wrjewski/balerx/.github/actions/scan@v0.2.2"),
         "{public_readme}"
     );
     assert!(
@@ -375,7 +375,7 @@ fn github_action_fails_closed_on_verify_and_pins_release() {
         let hosted = fs::read_to_string(docs.join("scan/github-action.md"))
             .expect("hosted GitHub Action docs");
         assert!(
-            hosted.contains("wrjewski/balerx/.github/actions/scan@v0.2.1"),
+            hosted.contains("wrjewski/balerx/.github/actions/scan@v0.2.2"),
             "{hosted}"
         );
         assert!(
