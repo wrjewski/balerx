@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-25
+
+- `install.sh` and `install.ps1` no longer pass `--cert-identity` together with `--signer-workflow` to `gh attestation verify`. The `gh` fallback runs only when `gh` is signed in. When `gh` is missing or not signed in, the installer warns that the release signature was not checked and continues. A signed-in `gh` still stops the install when attestation verification fails. `SHA256SUMS` must still match (#346).
+
+- Build-from-source instructions use `cargo install --git https://github.com/wrjewski/balerx.git --locked balerx-cli`. Linux and macOS quick-install snippets include `export PATH="$HOME/.local/bin:$PATH"`, and versioned install examples name `v0.2.1` (#346).
+
+- The README demo GIF is the scanner 0.2.1 recording (#117, #172).
+
+- The scan GitHub Action defaults `version` to `0.2.2`, and docs pin the action at `@v0.2.2`.
+
 ## [0.2.1] - 2026-12-18
 
 - A non-TTY `balerx uninstall` without `--yes` exits 1 and deletes nothing. The rerun hint includes `--purge` when that flag was passed (#114).
