@@ -54,7 +54,7 @@ glob = "0.3"
 dirs = "7.0"
 hostname = "0.4"
 # 3.5.2 keeps rustls with webpki-roots 1.x (RUSTSEC-2026-0381).
-ureq = { version = "=3.6.0", default-features = false, features = [
+ureq = { version = "=3.6.1", default-features = false, features = [
     "rustls",
     "json",
     "gzip",
